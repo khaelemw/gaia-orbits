@@ -53,61 +53,93 @@ pub struct Search {
     /// circular periodogram's highest peak, to the nearest maximum. Otherwise
     /// a multi-start search for the highest maximum.
     pub local: bool,
+    /// The motion under the Keplerian orbits: linear, or with an
+    /// acceleration or a jerk as the DR4 exoplanet pipeline's
+    /// OrbitalAlternativeAcceleration and OrbitalAlternativeJerk models
+    /// (Sahlmann et al. 2026, eqs. 2-3; their constant offsets span the same
+    /// columns, so the fit and `ln L` are the same).
+    pub motion: Motion,
 }
 
-/// Where a local ascent of `ln L` from the orbit `(P, e, t_p)` ends: the
+/// An orbit's period (days), eccentricity and time of periastron (data
+/// frame).
+pub type Shape = (f64, f64, f64);
+
+/// Where a local ascent of `ln L` from the orbits `(P, e, t_p)` ends: the
 /// same likelihood as the refinement (jitter and linear parameters
-/// profiled), the same damped Newton steps, so an orbit at a maximum stays
-/// put and one that is not moves to the nearest maximum.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// profiled), the same damped Newton steps, so orbits at a maximum stay put
+/// and ones that are not move to the nearest maximum.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Ascent {
     /// `ln L` at the start.
     pub start: f64,
     /// `ln L` where the ascent ends.
     pub end: f64,
-    /// The orbit there: period (days), eccentricity, time of periastron
-    /// (data frame).
-    pub orbit: (f64, f64, f64),
+    /// The orbits there, in the order given.
+    pub orbits: Vec<Shape>,
 }
 
-/// The local ascent of `ln L` on `points` from `orbit` (see [`Ascent`]),
-/// periods held within `periods` (days).
+/// The fit of one or two orbits on `search`'s background, all their
+/// Thiele-Innes constants linear: with two, the first joins the background
+/// (rustellar's known orbits) and the second is the trial.
+fn model_fit(search: &AstrometricPeriodogram, jitter: bool, orbits: &[Shape]) -> Option<AstrometricFit> {
+    match orbits {
+        [(p, e, tp)] => orbit_fit(search, jitter, *p, *e, *tp),
+        [first, (p, e, tp)] => orbit_fit(&search.clone().with_known_orbits(&[*first]).ok()?, jitter, *p, *e, *tp),
+        _ => None,
+    }
+}
+
+/// The local ascent of `ln L` on `points` from one or two `orbits` (see
+/// [`Ascent`]) on the background `motion`, periods held within `periods`
+/// (days).
 ///
 /// # Errors
 ///
-/// From the fit.
+/// From the fit, or for other than one or two orbits.
 pub fn ascent_from(
     points: &Points,
     ref_epoch: f64,
     jitter: bool,
-    orbit: (f64, f64, f64),
+    motion: Motion,
+    orbits: &[Shape],
     periods: (f64, f64),
 ) -> Result<Ascent> {
-    let search = search_of(astrometry(points)?, ref_epoch, Motion::Linear)?;
+    let search = search_of(astrometry(points)?, ref_epoch, motion)?;
     let settings = Search { periods, ..Search::default() };
     let bounds = Bounds::of(&settings, (ref_epoch - TIME_ZERO_YEAR) * DAYS_PER_YEAR);
-    let f = |u: [f64; 3]| objective(&search, jitter, &bounds, u);
-    let (p, e, tp) = orbit;
-    let start = log_likelihood_at(points, ref_epoch, jitter, orbit)?;
-    let u = local_minimum(&f, bounds.encode(p, e, tp), |v| bounds.steps(v, 1e-4, 1e-3, 1e-3));
-    let end = bounds.decode(u);
-    let fit = orbit_fit(&search, jitter, end.0, end.1, end.2).ok_or_else(|| anyhow!("no fit at the ascent's end"))?;
-    Ok(Ascent { start, end: fit.log_likelihood(), orbit: end })
+    let start = log_likelihood_at(points, ref_epoch, jitter, motion, orbits)?;
+    let end: Vec<Shape> = match orbits {
+        [(p, e, tp)] => {
+            let f = |u: [f64; 3]| objective(&search, jitter, &bounds, u);
+            let u = local_minimum(&f, bounds.encode(*p, *e, *tp), |v| bounds.steps(v, 1e-4, 1e-3, 1e-3));
+            vec![bounds.decode(u)]
+        }
+        [a, b] => {
+            let f = |u: [f64; 6]| objective_two(&search, jitter, &bounds, u);
+            let u = local_minimum_n(&f, encode_two(&bounds, *a, *b), |v| steps_two(&bounds, v, 1e-4, 1e-3, 1e-3));
+            let (a, b) = decode_two(&bounds, u);
+            vec![a, b]
+        }
+        _ => return Err(anyhow!("{} orbits: one or two", orbits.len())),
+    };
+    let fit = model_fit(&search, jitter, &end).ok_or_else(|| anyhow!("no fit at the ascent's end"))?;
+    Ok(Ascent { start, end: fit.log_likelihood(), orbits: end })
 }
 
-/// `ln L` of the orbit `(P, e, t_p)` (days; `t_p` in the data's frame) on
-/// `points`, the jitter (if `jitter`) and the linear parameters at their
-/// best: how well another solution's orbit fits the same data.
+/// `ln L` of one or two orbits `(P, e, t_p)` (days; `t_p` in the data's
+/// frame) on the background `motion` on `points`, the jitter (if `jitter`)
+/// and the linear parameters at their best: how well another solution's
+/// orbits fit the same data.
 ///
 /// # Errors
 ///
-/// From the fit.
-pub fn log_likelihood_at(points: &Points, ref_epoch: f64, jitter: bool, orbit: (f64, f64, f64)) -> Result<f64> {
-    let search = search_of(astrometry(points)?, ref_epoch, Motion::Linear)?;
-    let (p, e, tp) = orbit;
-    orbit_fit(&search, jitter, p, e, tp)
+/// From the fit, or for other than one or two orbits.
+pub fn log_likelihood_at(points: &Points, ref_epoch: f64, jitter: bool, motion: Motion, orbits: &[Shape]) -> Result<f64> {
+    let search = search_of(astrometry(points)?, ref_epoch, motion)?;
+    model_fit(&search, jitter, orbits)
         .map(|f| f.log_likelihood())
-        .ok_or_else(|| anyhow!("no fit at P {p}, e {e}, t_p {tp}"))
+        .ok_or_else(|| anyhow!("no fit at {orbits:?}"))
 }
 
 /// The indices of the `count` highest local maxima of `power` over
@@ -161,6 +193,7 @@ impl Default for Search {
             circular_steps: None,
             starts: 3,
             local: false,
+            motion: Motion::Linear,
         }
     }
 }
@@ -199,15 +232,30 @@ pub struct Solution {
     pub pmdec: Value,
     /// The orbit fit's jitter, mas (0 without one).
     pub jitter: Value,
-    /// The single-star fit's jitter, mas, held in the periodograms.
+    /// The jitter of the background alone (the single star's, or with the
+    /// acceleration or jerk the orbits are fitted on), mas, held in the
+    /// periodograms.
     pub jitter_single: f64,
     /// `chi^2` of the orbit, with its jitter.
     pub chi_squared: f64,
-    /// `chi^2` of the five-parameter fit, with the single-star jitter.
+    /// `chi^2` of the background alone, with its jitter.
     pub chi_squared_background: f64,
     /// `ln L` of the fits with their own jitters: single star, acceleration,
-    /// jerk, Keplerian orbit.
+    /// jerk, Keplerian orbits (one, or two from [`solve_two`]).
     pub log_likelihood: [f64; 4],
+    /// Free parameters of the Keplerian model, the jitter not counted: 12
+    /// for one orbit on a linear motion, 2 more with an acceleration, 4 with
+    /// a jerk, 7 more for a second orbit (DR4: 13, 15, 17, 20 with the
+    /// jitter).
+    pub keplerian_parameters: usize,
+    /// A two-orbit solution's second orbit ([`solve_two`]): period (days),
+    /// eccentricity, time of periastron (days since J2010.0), semi-major axis
+    /// (mas), inclination, argument of periastron and ascending node
+    /// (degrees); no errors. Then the first orbit's errors are NaN too.
+    pub second: Option<[f64; 7]>,
+    /// For a two-orbit solution, `ln L` of the best single orbit it started
+    /// from; else NaN.
+    pub log_likelihood_one_orbit: f64,
     /// The circular periodogram's highest peak: its period, days, and its
     /// false-alarm probability.
     pub circular_period: f64,
@@ -235,14 +283,16 @@ pub const PARAMETERS: [usize; 4] = [5, 7, 9, 12];
 impl Solution {
     /// BIC = -2 ln L + k ln n (Schwarz 1978) of each model in
     /// `log_likelihood`, with the jitter counted in `k` where it was fitted
-    /// (DR4 pipeline, Sahlmann et al. 2026, Table 1: 6, 8, 10, 13).
+    /// (DR4 pipeline, Sahlmann et al. 2026, Table 1: 6, 8, 10, and 13, 15,
+    /// 17 or 20 for the Keplerian models).
     #[must_use]
     pub fn bic(&self, jitter: bool) -> [f64; 4] {
         #[allow(clippy::cast_precision_loss)]
         let ln_n = (self.points as f64).ln();
         std::array::from_fn(|k| {
+            let model = if k == 3 { self.keplerian_parameters } else { PARAMETERS[k] };
             #[allow(clippy::cast_precision_loss)]
-            let free = (PARAMETERS[k] + usize::from(jitter)) as f64;
+            let free = (model + usize::from(jitter)) as f64;
             free.mul_add(ln_n, -2.0 * self.log_likelihood[k])
         })
     }
@@ -350,6 +400,28 @@ fn orbit_fit(search: &AstrometricPeriodogram, jitter: bool, p: f64, e: f64, tp: 
 fn objective(search: &AstrometricPeriodogram, jitter: bool, bounds: &Bounds, u: [f64; 3]) -> f64 {
     let (p, e, tp) = bounds.decode(u);
     orbit_fit(search, jitter, p, e, tp).map_or(f64::INFINITY, |f| -2.0 * f.log_likelihood())
+}
+
+/// Two orbits' `u`, each as [`Bounds::encode`].
+fn encode_two(bounds: &Bounds, a: Shape, b: Shape) -> [f64; 6] {
+    let (ua, ub) = (bounds.encode(a.0, a.1, a.2), bounds.encode(b.0, b.1, b.2));
+    [ua[0], ua[1], ua[2], ub[0], ub[1], ub[2]]
+}
+
+fn decode_two(bounds: &Bounds, u: [f64; 6]) -> (Shape, Shape) {
+    (bounds.decode([u[0], u[1], u[2]]), bounds.decode([u[3], u[4], u[5]]))
+}
+
+fn steps_two(bounds: &Bounds, u: [f64; 6], dln_p: f64, de: f64, dm: f64) -> [f64; 6] {
+    let (a, b) = (bounds.steps([u[0], u[1], u[2]], dln_p, de, dm), bounds.steps([u[3], u[4], u[5]], dln_p, de, dm));
+    [a[0], a[1], a[2], b[0], b[1], b[2]]
+}
+
+/// `-2 ln L` of two orbits at `u`, the jitter (if fitted) and every linear
+/// parameter (both orbits' Thiele-Innes constants among them) profiled.
+fn objective_two(search: &AstrometricPeriodogram, jitter: bool, bounds: &Bounds, u: [f64; 6]) -> f64 {
+    let (a, b) = decode_two(bounds, u);
+    model_fit(search, jitter, &[a, b]).map_or(f64::INFINITY, |f| -2.0 * f.log_likelihood())
 }
 
 /// The background-only fit: with its jitter fitted, or with the errors as
@@ -475,6 +547,133 @@ fn local_minimum(f: &impl Fn([f64; 3]) -> f64, start: [f64; 3], h: impl Fn([f64;
     u
 }
 
+/// Nelder-Mead in `N` dimensions (Nelder & Mead 1965, the standard
+/// coefficients: reflection 1, expansion 2, contraction 1/2, shrink 1/2),
+/// as [`nelder_mead`] for any dimension.
+fn nelder_mead_n<const N: usize>(f: &impl Fn([f64; N]) -> f64, start: [f64; N], step: [f64; N], iterations: usize) -> [f64; N] {
+    let mut simplex: Vec<([f64; N], f64)> = (0..=N)
+        .map(|k| {
+            let mut x = start;
+            if k > 0 {
+                x[k - 1] += step[k - 1];
+            }
+            (x, f(x))
+        })
+        .collect();
+    let combine = |a: [f64; N], b: [f64; N], t: f64| -> [f64; N] { std::array::from_fn(|k| a[k] + t * (b[k] - a[k])) };
+    for _ in 0..iterations {
+        simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if (simplex[N].1 - simplex[0].1).abs() <= 1e-10 * (1.0 + simplex[0].1.abs()) {
+            break;
+        }
+        let mut centroid = [0.0; N];
+        for (x, _) in &simplex[..N] {
+            for k in 0..N {
+                #[allow(clippy::cast_precision_loss)]
+                let share = x[k] / N as f64;
+                centroid[k] += share;
+            }
+        }
+        let worst = simplex[N];
+        let reflected = combine(centroid, worst.0, -1.0);
+        let fr = f(reflected);
+        if fr < simplex[0].1 {
+            let expanded = combine(centroid, worst.0, -2.0);
+            let fe = f(expanded);
+            simplex[N] = if fe < fr { (expanded, fe) } else { (reflected, fr) };
+        } else if fr < simplex[N - 1].1 {
+            simplex[N] = (reflected, fr);
+        } else {
+            let contracted = combine(centroid, worst.0, 0.5);
+            let fc = f(contracted);
+            if fc < worst.1 {
+                simplex[N] = (contracted, fc);
+            } else {
+                let best = simplex[0].0;
+                for s in &mut simplex[1..] {
+                    s.0 = combine(best, s.0, 0.5);
+                    s.1 = f(s.0);
+                }
+            }
+        }
+    }
+    simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
+    simplex[0].0
+}
+
+/// [`derivatives`] in `N` dimensions.
+fn derivatives_n<const N: usize>(f: &impl Fn([f64; N]) -> f64, u: [f64; N], h: [f64; N]) -> ([f64; N], [[f64; N]; N]) {
+    let f0 = f(u);
+    let mut g = [0.0; N];
+    let mut hess = [[0.0; N]; N];
+    for i in 0..N {
+        for j in i..N {
+            let at = |si: f64, sj: f64| {
+                let mut x = u;
+                x[i] += si * h[i];
+                x[j] += sj * h[j];
+                f(x)
+            };
+            if i == j {
+                let (up, down) = (at(0.5, 0.5), at(-0.5, -0.5));
+                g[i] = (up - down) / h[i];
+                hess[i][i] = (up - 2.0 * f0 + down) / (0.25 * h[i] * h[i]);
+            } else {
+                hess[i][j] = (at(1.0, 1.0) - at(1.0, -1.0) - at(-1.0, 1.0) + at(-1.0, -1.0)) / (4.0 * h[i] * h[j]);
+                hess[j][i] = hess[i][j];
+            }
+        }
+    }
+    (g, hess)
+}
+
+/// [`local_minimum`] in `N` dimensions; each damped step solves `M s = -g`
+/// by Cholesky, the damping raised until `M` is positive definite (so every
+/// step is a descent direction).
+fn local_minimum_n<const N: usize>(f: &impl Fn([f64; N]) -> f64, start: [f64; N], h: impl Fn([f64; N]) -> [f64; N]) -> [f64; N] {
+    let mut u = start;
+    let mut fu = f(u);
+    let mut lambda = 1e-3;
+    for _ in 0..500 {
+        let (g, hess) = derivatives_n(f, u, h(u));
+        let mut improved = false;
+        while lambda < 1e12 {
+            let mut m: Vec<f64> = hess.iter().flatten().copied().collect();
+            for k in 0..N {
+                m[k * N + k] += lambda * hess[k][k].abs().max(1e-12);
+            }
+            let Some(l) = cholesky(&m, N) else {
+                lambda *= 10.0;
+                continue;
+            };
+            // L L^T s = -g: forward, then back substitution.
+            let mut z = [0.0; N];
+            for i in 0..N {
+                z[i] = (-g[i] - (0..i).map(|k| l[i * N + k] * z[k]).sum::<f64>()) / l[i * N + i];
+            }
+            let mut step = [0.0; N];
+            for i in (0..N).rev() {
+                step[i] = (z[i] - (i + 1..N).map(|k| l[k * N + i] * step[k]).sum::<f64>()) / l[i * N + i];
+            }
+            let v: [f64; N] = std::array::from_fn(|k| u[k] + step[k]);
+            let fv = f(v);
+            if fv < fu {
+                let gain = fu - fv;
+                u = v;
+                fu = fv;
+                lambda = (lambda * 0.3).max(1e-9);
+                improved = gain > 1e-10;
+                break;
+            }
+            lambda *= 10.0;
+        }
+        if !improved {
+            break;
+        }
+    }
+    u
+}
+
 /// The covariance of `u` from the curvature of the profile `-2 ln L`: `2 H^-1`.
 fn curvature(f: &impl Fn([f64; 3]) -> f64, u: [f64; 3], h: [f64; 3]) -> Option<[[f64; 3]; 3]> {
     let f0 = f(u);
@@ -539,7 +738,18 @@ fn cholesky(a: &[f64], n: usize) -> Option<Vec<f64>> {
     Some(l)
 }
 
-/// An orbit and astrometry to simulate, for injection and recovery.
+/// One orbit to simulate: period (days), eccentricity, time of periastron
+/// (days in the data's frame, since J2010.0) and Thiele-Innes constants
+/// (A, B, F, G), mas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TruthOrbit {
+    pub period: f64,
+    pub eccentricity: f64,
+    pub periastron: f64,
+    pub thiele_innes: [f64; 4],
+}
+
+/// Orbits and astrometry to simulate, for injection and recovery.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Truth {
     /// Period, days.
@@ -554,12 +764,19 @@ pub struct Truth {
     pub parallax: f64,
     /// Proper motion (alpha*, delta), mas/yr.
     pub proper_motion: (f64, f64),
+    /// Acceleration (alpha*, delta), mas/yr^2, as `g tau^2 / 2` from the
+    /// reference epoch; zero for none.
+    pub acceleration: (f64, f64),
+    /// Jerk (alpha*, delta), mas/yr^3, as `j tau^3 / 6`; zero for none.
+    pub jerk: (f64, f64),
+    /// A second orbit, if any.
+    pub second: Option<TruthOrbit>,
     /// Jitter added to the errors in quadrature, mas.
     pub jitter: f64,
 }
 
 impl Truth {
-    /// The photocentre orbit's semi-major axis (mas), inclination,
+    /// The first orbit's photocentre semi-major axis (mas), inclination,
     /// argument of periastron and ascending node (degrees).
     ///
     /// # Errors
@@ -574,12 +791,46 @@ impl Truth {
             orbit.ascending_node().to_degrees(),
         ])
     }
+
+    /// The orbits' `(P, e, t_p)`, the first then any second.
+    #[must_use]
+    pub fn shapes(&self) -> Vec<Shape> {
+        let mut out = vec![(self.period, self.eccentricity, self.periastron)];
+        out.extend(self.second.map(|o| (o.period, o.eccentricity, o.periastron)));
+        out
+    }
+
+    /// The same astrometry with no orbit (every Thiele-Innes constant 0):
+    /// noise alone about the motion, for the false-positive rate.
+    #[must_use]
+    pub fn without_orbits(&self) -> Self {
+        Self {
+            thiele_innes: [0.0; 4],
+            second: self.second.map(|o| TruthOrbit { thiele_innes: [0.0; 4], ..o }),
+            ..*self
+        }
+    }
+}
+
+/// `(X, Y) = (cos E - e, sqrt(1 - e^2) sin E)` at `t`, by Newton's method
+/// on Kepler's equation, apart from rustellar's solver.
+fn elliptic_xy(t: f64, period: f64, e: f64, periastron: f64) -> (f64, f64) {
+    let m = (std::f64::consts::TAU * (t - periastron) / period).rem_euclid(std::f64::consts::TAU);
+    let mut ecc = if e > 0.8 { std::f64::consts::PI } else { m };
+    for _ in 0..100 {
+        let step = (ecc - e * ecc.sin() - m) / (1.0 - e * ecc.cos());
+        ecc -= step;
+        if step.abs() < 1e-15 {
+            break;
+        }
+    }
+    (ecc.cos() - e, (1.0 - e * e).sqrt() * ecc.sin())
 }
 
 /// `points` with each `w` replaced by the along-scan position of `truth`
 /// (offsets zero about the reference, motion from `ref_epoch`, Julian years)
 /// plus Gaussian noise of variance `error^2 + jitter^2`: the same times, scan
-/// angles, parallax factors and errors. The orbit is computed here, apart
+/// angles, parallax factors and errors. The orbits are computed here, apart
 /// from rustellar's, by Newton's method on Kepler's equation:
 /// `d alpha* = B X + G Y`, `d delta = A X + F Y`, `X = cos E - e`,
 /// `Y = sqrt(1 - e^2) sin E`.
@@ -587,28 +838,27 @@ impl Truth {
 pub fn simulate(points: &Points, ref_epoch: f64, truth: &Truth, seed: u64) -> Points {
     let mut rng = Normal(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03);
     let epoch = (ref_epoch - TIME_ZERO_YEAR) * DAYS_PER_YEAR;
-    let [a, b, f, g] = truth.thiele_innes;
-    let e = truth.eccentricity;
+    let first = TruthOrbit {
+        period: truth.period,
+        eccentricity: truth.eccentricity,
+        periastron: truth.periastron,
+        thiele_innes: truth.thiele_innes,
+    };
     let mut out = points.clone();
     for i in 0..points.len() {
         let t = points.time[i];
-        let m = (std::f64::consts::TAU * (t - truth.periastron) / truth.period).rem_euclid(std::f64::consts::TAU);
-        let mut ecc = if e > 0.8 { std::f64::consts::PI } else { m };
-        for _ in 0..100 {
-            let step = (ecc - e * ecc.sin() - m) / (1.0 - e * ecc.cos());
-            ecc -= step;
-            if step.abs() < 1e-15 {
-                break;
-            }
-        }
-        let x = ecc.cos() - e;
-        let y = (1.0 - e * e).sqrt() * ecc.sin();
         let (sin, cos) = points.scan_angle[i].sin_cos();
         let dt = (t - epoch) / DAYS_PER_YEAR;
-        let model = truth.parallax * points.parallax_factor[i]
+        let (half, sixth) = (0.5 * dt * dt, dt * dt * dt / 6.0);
+        let mut model = truth.parallax * points.parallax_factor[i]
             + (truth.proper_motion.0 * sin + truth.proper_motion.1 * cos) * dt
-            + sin * (b * x + g * y)
-            + cos * (a * x + f * y);
+            + (truth.acceleration.0 * sin + truth.acceleration.1 * cos) * half
+            + (truth.jerk.0 * sin + truth.jerk.1 * cos) * sixth;
+        for o in std::iter::once(first).chain(truth.second) {
+            let [a, b, f, g] = o.thiele_innes;
+            let (x, y) = elliptic_xy(t, o.period, o.eccentricity, o.periastron);
+            model += sin * (b * x + g * y) + cos * (a * x + f * y);
+        }
         out.w[i] = model + points.error[i].hypot(truth.jitter) * rng.next();
     }
     out
@@ -664,6 +914,20 @@ fn linear_values(fit: &AstrometricFit) -> Result<[f64; 9]> {
     Ok(v)
 }
 
+/// Free parameters of `orbits` Keplerian orbits on `motion`, the jitter not
+/// counted: the five astrometric parameters, two per extra degree of the
+/// motion, and seven per orbit (four Thiele-Innes constants, P, e, the
+/// mean anomaly).
+#[must_use]
+pub fn keplerian_parameters(motion: Motion, orbits: usize) -> usize {
+    let extra = match motion {
+        Motion::Accelerated => 2,
+        Motion::Jerk => 4,
+        _ => 0,
+    };
+    5 + extra + 7 * orbits
+}
+
 /// The best orbit of `points` (about the catalogue position, offsets and
 /// proper motion at `ref_epoch`, Julian years).
 ///
@@ -678,8 +942,15 @@ pub fn solve(points: &Points, ref_epoch: f64, settings: &Search, threads: NonZer
     let single = background_fit(&base, jitter)?;
     let accelerated = background_fit(&search_of(data.clone(), ref_epoch, Motion::Accelerated)?, jitter)?;
     let jerk = background_fit(&search_of(data.clone(), ref_epoch, Motion::Jerk)?, jitter)?;
-    // The periodograms hold the single-star jitter.
-    let fixed = search_of(data.with_jitter(single.jitter())?, ref_epoch, Motion::Linear)?;
+    // The orbits' background: the single star's, or with the acceleration or
+    // jerk; the periodograms hold its jitter.
+    let (base, background) = match settings.motion {
+        Motion::Linear => (base, &single),
+        Motion::Accelerated => (search_of(data.clone(), ref_epoch, Motion::Accelerated)?, &accelerated),
+        Motion::Jerk => (search_of(data.clone(), ref_epoch, Motion::Jerk)?, &jerk),
+        other => return Err(anyhow!("motion {other:?} not supported")),
+    };
+    let fixed = search_of(data.with_jitter(background.jitter())?, ref_epoch, settings.motion)?;
     // A transit's CCDs are seconds apart, transits at least 0.07 d: the
     // periodograms score each transit once (rustellar's grouped scan); the
     // refinement and the errors use every CCD exactly.
@@ -716,7 +987,8 @@ pub fn solve(points: &Points, ref_epoch: f64, settings: &Search, threads: NonZer
 
     // Multi-start: the refinement from each of the eccentric periodogram's
     // highest distinct peaks (local maxima over period, more than 5% apart)
-    // and from the circular one's, keeping the highest likelihood.
+    // and from the circular one's, each also from near-circular, keeping the
+    // highest likelihood.
     let clock = std::time::Instant::now();
     let bounds = Bounds::of(settings, (ref_epoch - TIME_ZERO_YEAR) * DAYS_PER_YEAR);
     let f = |u: [f64; 3]| objective(&base, jitter, &bounds, u);
@@ -744,8 +1016,11 @@ pub fn solve(points: &Points, ref_epoch: f64, settings: &Search, threads: NonZer
         });
         u = local_minimum(&f, bounds.encode(p, e, tp), |v| bounds.steps(v, 1e-4, 1e-3, 1e-3));
     } else {
+        // Each start also near-circular, as DR4's starting values
+        // (Sahlmann et al. 2026, Sect. 3.3).
+        let near_circular: Vec<Shape> = starts.iter().map(|&(p, _, tp)| (p, CIRCULAR_START, tp)).collect();
         let mut best_value = f64::INFINITY;
-        for &(p, e, tp) in &starts {
+        for &(p, e, tp) in starts.iter().chain(&near_circular) {
             let mut v = bounds.encode(p, e, tp);
             for _ in 0..3 {
                 v = nelder_mead(f, v, bounds.steps(v, 0.05, 0.5, 0.3), 2000);
@@ -895,15 +1170,18 @@ pub fn solve(points: &Points, ref_epoch: f64, settings: &Search, threads: NonZer
         pmra: v(best_elements[5], 8),
         pmdec: v(best_elements[6], 9),
         jitter: Value { value: fit.jitter(), error: fit.jitter_standard_error().unwrap_or(f64::NAN) },
-        jitter_single: single.jitter(),
+        jitter_single: background.jitter(),
         chi_squared: fit.chi_squared(),
-        chi_squared_background: single.chi_squared(),
+        chi_squared_background: background.chi_squared(),
         log_likelihood: [
             single.log_likelihood(),
             accelerated.log_likelihood(),
             jerk.log_likelihood(),
             fit.log_likelihood(),
         ],
+        keplerian_parameters: keplerian_parameters(settings.motion, 1),
+        second: None,
+        log_likelihood_one_orbit: f64::NAN,
         circular_period: circular_periods[circular_best],
         false_alarm_probability,
         flat: lu.is_none(),
@@ -911,5 +1189,137 @@ pub fn solve(points: &Points, ref_epoch: f64, settings: &Search, threads: NonZer
         periodogram_period: p0,
         trials,
         timings: [t_periodogram, t_refine, t_curvature, t_monte_carlo],
+    })
+}
+
+/// The eccentricity of a near-circular start: inside (0, 1) for the logit.
+const CIRCULAR_START: f64 = 0.01;
+
+/// Two Keplerian orbits on `settings.motion`, as the DR4 exoplanet
+/// pipeline's OrbitalAlternativeMultiple model (Sahlmann et al. 2026,
+/// Table 1: two orbits on the five-parameter motion, 20 parameters with the
+/// jitter). Each orbit is linear in its own Thiele-Innes constants (Wright &
+/// Howard 2009), so both orbits' constants and the background are one
+/// least-squares solve at given periods, eccentricities and times of
+/// periastron (rustellar's known orbits).
+///
+/// The search, as DR4 reaches the two-Keplerian model (Sahlmann et al.
+/// 2026, Sect. 3.5, Fig. 9): the best single orbit ([`solve`]) on the
+/// linear, accelerated and jerk motions; for each, a periodogram for a
+/// second orbit on `settings.motion` with the first one's constants fitted
+/// at every trial and its jitter held, and a joint refinement of both
+/// orbits' six nonlinear parameters (Nelder-Mead, then damped Newton) from
+/// each of its highest distinct peaks, from the scan's eccentricities and
+/// from near-circular ones (DR4's starting values, Sect. 3.3); then once
+/// more for each orbit of the best pair with the other held, so neither
+/// orbit depends on which was found first. The
+/// highest likelihood is kept, its orbits in increasing period. The
+/// periodograms are the same grid and grouping as [`solve`]'s. No errors
+/// are computed (NaN).
+///
+/// # Errors
+///
+/// From the fits: too few points or a degenerate design.
+pub fn solve_two(points: &Points, ref_epoch: f64, settings: &Search, threads: NonZeroUsize) -> Result<Solution> {
+    let clock = std::time::Instant::now();
+    let jitter = settings.jitter;
+    let one = solve(points, ref_epoch, &Search { draws: 0, ..settings.clone() }, threads)?;
+    let data = astrometry(points)?;
+    let base = search_of(data.clone(), ref_epoch, settings.motion)?;
+    let bounds = Bounds::of(settings, (ref_epoch - TIME_ZERO_YEAR) * DAYS_PER_YEAR);
+    let periods = base.periods(settings.periods.0, settings.periods.1, settings.oversampling)?;
+    let f = |u: [f64; 6]| objective_two(&base, jitter, &bounds, u);
+    // The first orbit as DR4 reaches the two-Keplerian model (Sahlmann et
+    // al. 2026, Sect. 3.5, Fig. 9): the single Keplerian on the linear,
+    // accelerated and jerk motions, the second orbit's periodogram always on
+    // the linear motion. The other motions' orbits only seed the scan.
+    let mut firsts = vec![(one.period.value, one.eccentricity.value, one.periastron.value)];
+    for motion in [Motion::Linear, Motion::Accelerated, Motion::Jerk] {
+        if motion == settings.motion {
+            continue;
+        }
+        if let Ok(o) = solve(points, ref_epoch, &Search { draws: 0, motion, ..settings.clone() }, threads) {
+            firsts.push((o.period.value, o.eccentricity.value, o.periastron.value));
+        }
+    }
+    let mut best: Option<([f64; 6], f64)> = None;
+    let mut trials = 0;
+    for pass in 0..2 {
+        let held: Vec<Shape> = match (pass, best) {
+            (0, _) => firsts.clone(),
+            (_, Some((u, _))) => {
+                let (a, b) = decode_two(&bounds, u);
+                vec![a, b]
+            }
+            _ => break,
+        };
+        for h in held {
+            let at = model_fit(&base, jitter, &[h]).ok_or_else(|| anyhow!("no fit at {h:?}"))?;
+            let scan = search_of(data.clone().with_jitter(at.jitter())?, ref_epoch, settings.motion)?
+                .with_known_orbits(&[h])?
+                .with_eccentricities(settings.eccentricities.clone(), settings.phases)?;
+            let scan = if settings.grouped { scan.with_groups(TRANSIT_GAP)? } else { scan };
+            let result = scan.run(&periods, threads)?;
+            trials += periods.len();
+            for k in peaks_of(result.delta_chi_squared(), &periods, settings.starts) {
+                let other = (periods[k], result.eccentricities()[k], result.times_of_periastron()[k]);
+                // From the scan's orbits, and from near-circular ones as
+                // DR4's starting values (Sahlmann et al. 2026, Sect. 3.3).
+                let near_circular = |o: Shape| (o.0, CIRCULAR_START, o.2);
+                for (a, b) in [(h, other), (near_circular(h), near_circular(other))] {
+                    let mut v = encode_two(&bounds, a, b);
+                    for _ in 0..3 {
+                        v = nelder_mead_n(&f, v, steps_two(&bounds, v, 0.05, 0.5, 0.3), 4000);
+                    }
+                    v = local_minimum_n(&f, v, |w| steps_two(&bounds, w, 1e-4, 1e-3, 1e-3));
+                    let value = f(v);
+                    if value.is_finite() && best.is_none_or(|(_, b)| value < b) {
+                        best = Some((v, value));
+                    }
+                }
+            }
+        }
+    }
+    let (u, _) = best.ok_or_else(|| anyhow!("no two-orbit fit"))?;
+    let (a, b) = decode_two(&bounds, u);
+    let (a, b) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+    let fit = model_fit(&base, jitter, &[a, b]).ok_or_else(|| anyhow!("no two-orbit fit at the best"))?;
+    let (oa, ob) = (fit.known_orbits()[0], *fit.orbit().ok_or_else(|| anyhow!("no orbit"))?);
+    let campbell = |o: &AstrometricOrbit| {
+        [
+            o.semi_major_axis(),
+            o.inclination().to_degrees(),
+            o.argument_of_periastron().to_degrees(),
+            o.ascending_node().to_degrees(),
+        ]
+    };
+    let (ca, cb) = (campbell(&oa), campbell(&ob));
+    let v = |value: f64| Value { value, error: f64::NAN };
+    Ok(Solution {
+        period: v(a.0),
+        eccentricity: v(a.1),
+        periastron: v(a.2),
+        semi_major_axis: v(ca[0]),
+        inclination: v(ca[1]),
+        argument_of_periastron: v(ca[2]),
+        ascending_node: v(ca[3]),
+        parallax: v(fit.value(P::Parallax)?),
+        pmra: v(fit.value(P::RaProperMotion)? * DAYS_PER_YEAR),
+        pmdec: v(fit.value(P::DecProperMotion)? * DAYS_PER_YEAR),
+        jitter: Value { value: fit.jitter(), error: fit.jitter_standard_error().unwrap_or(f64::NAN) },
+        jitter_single: one.jitter_single,
+        chi_squared: fit.chi_squared(),
+        chi_squared_background: one.chi_squared_background,
+        log_likelihood: [one.log_likelihood[0], one.log_likelihood[1], one.log_likelihood[2], fit.log_likelihood()],
+        keplerian_parameters: keplerian_parameters(settings.motion, 2),
+        second: Some([b.0, b.1, b.2, cb[0], cb[1], cb[2], cb[3]]),
+        log_likelihood_one_orbit: one.log_likelihood[3],
+        circular_period: one.circular_period,
+        false_alarm_probability: one.false_alarm_probability,
+        flat: false,
+        points: fit.points(),
+        periodogram_period: one.periodogram_period,
+        trials: one.trials + trials,
+        timings: [one.timings[0], clock.elapsed().as_secs_f64(), 0.0, 0.0],
     })
 }

@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 csv = "1.4.0"
-rustellar = { git = "https://github.com/khaelemw/rustellar", rev = "54c1a4a303f188380a68ac30393227b92ca39bce", features = ["orbit", "joint"] }
+rustellar = { git = "https://github.com/khaelemw/rustellar", rev = "6309db7d6f01cc3b24a814728c14e164e9d55c81", features = ["orbit", "joint"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.155"
 wide = "1.7.1"

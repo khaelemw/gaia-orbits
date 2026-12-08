@@ -80,7 +80,7 @@ dependencies = [
 [[package]]
 name = "rustellar"
 version = "0.1.1"
-source = "git+https://github.com/khaelemw/rustellar?rev=54c1a4a303f188380a68ac30393227b92ca39bce#54c1a4a303f188380a68ac30393227b92ca39bce"
+source = "git+https://github.com/khaelemw/rustellar?rev=6309db7d6f01cc3b24a814728c14e164e9d55c81#6309db7d6f01cc3b24a814728c14e164e9d55c81"
 dependencies = [
  "rustellar-core",
  "rustellar-joint",
@@ -90,12 +90,12 @@ dependencies = [
 [[package]]
 name = "rustellar-core"
 version = "0.1.1"
-source = "git+https://github.com/khaelemw/rustellar?rev=54c1a4a303f188380a68ac30393227b92ca39bce#54c1a4a303f188380a68ac30393227b92ca39bce"
+source = "git+https://github.com/khaelemw/rustellar?rev=6309db7d6f01cc3b24a814728c14e164e9d55c81#6309db7d6f01cc3b24a814728c14e164e9d55c81"
 
 [[package]]
 name = "rustellar-fit"
 version = "0.1.1"
-source = "git+https://github.com/khaelemw/rustellar?rev=54c1a4a303f188380a68ac30393227b92ca39bce#54c1a4a303f188380a68ac30393227b92ca39bce"
+source = "git+https://github.com/khaelemw/rustellar?rev=6309db7d6f01cc3b24a814728c14e164e9d55c81#6309db7d6f01cc3b24a814728c14e164e9d55c81"
 dependencies = [
  "rustellar-core",
  "rustellar-model",
@@ -104,7 +104,7 @@ dependencies = [
 [[package]]
 name = "rustellar-joint"
 version = "0.1.0"
-source = "git+https://github.com/khaelemw/rustellar?rev=54c1a4a303f188380a68ac30393227b92ca39bce#54c1a4a303f188380a68ac30393227b92ca39bce"
+source = "git+https://github.com/khaelemw/rustellar?rev=6309db7d6f01cc3b24a814728c14e164e9d55c81#6309db7d6f01cc3b24a814728c14e164e9d55c81"
 dependencies = [
  "rustellar-core",
  "rustellar-mcmc",
@@ -115,7 +115,7 @@ dependencies = [
 [[package]]
 name = "rustellar-mcmc"
 version = "0.1.1"
-source = "git+https://github.com/khaelemw/rustellar?rev=54c1a4a303f188380a68ac30393227b92ca39bce#54c1a4a303f188380a68ac30393227b92ca39bce"
+source = "git+https://github.com/khaelemw/rustellar?rev=6309db7d6f01cc3b24a814728c14e164e9d55c81#6309db7d6f01cc3b24a814728c14e164e9d55c81"
 dependencies = [
  "rustellar-fit",
  "rustellar-model",
@@ -124,7 +124,7 @@ dependencies = [
 [[package]]
 name = "rustellar-model"
 version = "0.1.1"
-source = "git+https://github.com/khaelemw/rustellar?rev=54c1a4a303f188380a68ac30393227b92ca39bce#54c1a4a303f188380a68ac30393227b92ca39bce"
+source = "git+https://github.com/khaelemw/rustellar?rev=6309db7d6f01cc3b24a814728c14e164e9d55c81#6309db7d6f01cc3b24a814728c14e164e9d55c81"
 dependencies = [
  "rustellar-core",
 ]
@@ -132,7 +132,7 @@ dependencies = [
 [[package]]
 name = "rustellar-orbit"
 version = "0.1.0"
-source = "git+https://github.com/khaelemw/rustellar?rev=54c1a4a303f188380a68ac30393227b92ca39bce#54c1a4a303f188380a68ac30393227b92ca39bce"
+source = "git+https://github.com/khaelemw/rustellar?rev=6309db7d6f01cc3b24a814728c14e164e9d55c81#6309db7d6f01cc3b24a814728c14e164e9d55c81"
 
 [[package]]
 name = "ryu"

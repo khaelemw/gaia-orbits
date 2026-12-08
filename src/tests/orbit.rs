@@ -110,3 +110,97 @@ fn peaks_are_distinct_local_maxima() {
     assert_eq!(peaks_of(&power, &periods, 3), vec![2, 6, 9]);
     assert_eq!(peaks_of(&power, &periods, 1), vec![2]);
 }
+
+/// Along-scan points of a star with several orbits and an acceleration
+/// (mas/yr^2), as [`simulate`].
+fn simulate_many(orbits: &[AstrometricOrbit], acceleration: [f64; 2], noise: f64, seed: u64) -> Points {
+    let mut rng = Lcg(seed);
+    let mut p = Points::default();
+    let reference = (2017.5 - TIME_ZERO_YEAR) * DAYS_PER_YEAR;
+    for k in 0..300 {
+        let t = 1700.0 + 1850.0 * (f64::from(k) + 0.5 * rng.uniform()) / 300.0;
+        let psi = (rng.uniform() * 360.0 - 180.0).to_radians();
+        let pf = (std::f64::consts::TAU * t / DAYS_PER_YEAR).sin() * 0.9;
+        let tau = (t - reference) / DAYS_PER_YEAR;
+        let (mut ox, mut oy) = (0.3 - 10.0 * tau + 0.5 * acceleration[0] * tau * tau, -0.2 + 6.0 * tau + 0.5 * acceleration[1] * tau * tau);
+        for o in orbits {
+            let (x, y) = o.offset(t);
+            ox += x;
+            oy += y;
+        }
+        let (s, c) = psi.sin_cos();
+        p.time.push(t);
+        p.w.push(ox * s + oy * c + 4.0 * pf + noise * rng.normal());
+        p.error.push(noise);
+        p.scan_angle.push(psi);
+        p.parallax_factor.push(pf);
+    }
+    p
+}
+
+fn orbit(p: f64, e: f64, tp: f64, a: f64, i: f64, w: f64, node: f64) -> AstrometricOrbit {
+    AstrometricOrbit::from_campbell(p, e, tp, a, i.to_radians(), w.to_radians(), node.to_radians()).unwrap()
+}
+
+/// The models' free parameters with the jitter are DR4's (Sahlmann et al.
+/// 2026, Table 1): 13, 15, 17 and 20.
+#[test]
+fn keplerian_parameters_are_dr4s() {
+    use crate::orbit::keplerian_parameters;
+    use crate::output::model_of;
+    let with_jitter = |kind: &str| {
+        let (motion, count) = model_of(kind);
+        keplerian_parameters(motion, count) + 1
+    };
+    assert_eq!(with_jitter("OrbitalAlternative"), 13);
+    assert_eq!(with_jitter("OrbitalAlternativeAcceleration"), 15);
+    assert_eq!(with_jitter("OrbitalAlternativeJerk"), 17);
+    assert_eq!(with_jitter("OrbitalAlternativeMultiple"), 20);
+}
+
+/// An orbit on an accelerated motion: the search on that motion finds it,
+/// its `ln L` is above the same search's on a linear motion, and the
+/// acceleration-only fit is below both.
+#[test]
+fn recovers_an_orbit_on_an_acceleration() {
+    use rustellar::orbit::Motion;
+    let truth = orbit(620.0, 0.45, 2900.0, 1.2, 120.0, 220.0, 70.0);
+    let points = simulate_many(&[truth], [1.5, -0.8], 0.1, 13);
+    let settings = Search { draws: 0, motion: Motion::Accelerated, ..Search::default() };
+    let s = solve(&points, 2017.5, &settings, NonZeroUsize::new(4).unwrap()).unwrap();
+    assert!((s.period.value / 620.0 - 1.0).abs() < 0.01, "{}", s.period.value);
+    assert!((s.eccentricity.value - 0.45).abs() < 0.05, "{}", s.eccentricity.value);
+    assert_eq!(s.keplerian_parameters, 14);
+    let linear = solve(&points, 2017.5, &Search { motion: Motion::Linear, ..settings }, NonZeroUsize::new(4).unwrap()).unwrap();
+    assert!(s.log_likelihood[3] > linear.log_likelihood[3] + 10.0, "{} {}", s.log_likelihood[3], linear.log_likelihood[3]);
+    assert!(s.log_likelihood[1] < s.log_likelihood[3]);
+}
+
+/// Two orbits: the two-orbit search finds both periods and beats the best
+/// single orbit by far; the local ascent from its maximum stays there, and
+/// `log_likelihood_at` gives the same `ln L`.
+#[test]
+fn recovers_two_orbits() {
+    use crate::orbit::{ascent_from, log_likelihood_at, solve_two};
+    use rustellar::orbit::Motion;
+    let long = orbit(620.0, 0.45, 2900.0, 1.2, 120.0, 220.0, 70.0);
+    let short = orbit(95.0, 0.2, 2950.0, 0.5, 60.0, 40.0, 150.0);
+    let points = simulate_many(&[long, short], [0.0, 0.0], 0.1, 17);
+    let settings = Search { draws: 0, ..Search::default() };
+    let s = solve_two(&points, 2017.5, &settings, NonZeroUsize::new(4).unwrap()).unwrap();
+    let second = s.second.unwrap();
+    // In increasing period.
+    assert!((s.period.value / 95.0 - 1.0).abs() < 0.01, "{}", s.period.value);
+    assert!((second[0] / 620.0 - 1.0).abs() < 0.01, "{}", second[0]);
+    assert!((s.semi_major_axis.value - 0.5).abs() < 0.1, "{}", s.semi_major_axis.value);
+    assert!((second[3] - 1.2).abs() < 0.1, "{}", second[3]);
+    assert_eq!(s.keplerian_parameters, 19);
+    assert!(s.log_likelihood[3] > s.log_likelihood_one_orbit + 50.0);
+    assert!(s.reduced_chi_squared() < 1.3, "{}", s.reduced_chi_squared());
+    let orbits = [(s.period.value, s.eccentricity.value, s.periastron.value), (second[0], second[1], second[2])];
+    let at = log_likelihood_at(&points, 2017.5, true, Motion::Linear, &orbits).unwrap();
+    assert!((at - s.log_likelihood[3]).abs() < 1e-9 * at.abs(), "{at} {}", s.log_likelihood[3]);
+    let ascent = ascent_from(&points, 2017.5, true, Motion::Linear, &orbits, settings.periods).unwrap();
+    assert!((ascent.start - at).abs() < 1e-9 * at.abs());
+    assert!(ascent.end - ascent.start < 1e-3, "{} {}", ascent.start, ascent.end);
+}

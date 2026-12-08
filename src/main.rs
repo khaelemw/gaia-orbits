@@ -1,16 +1,24 @@
+use std::collections::{HashMap, HashSet};
+
+use gaia_orbits::output::{model_of, resumable};
 use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use gaia_orbits::epoch::{self, Options};
 use gaia_orbits::orbit::{self, Search};
+use rustellar::orbit::Motion;
 use gaia_orbits::reproduce::{self, NAMES};
 
 const USAGE: &str = "usage:
   gaia-orbits reproduce SAMPLE_CSV EPOCH_DIR OUT_CSV [--per-transit] [--excess-noise] [--dr4]
-  gaia-orbits orbit IDS_CSV EPOCH_DIR OUT_CSV [--max-period DAYS] [--threads N] [--exact-scan] [--no-jitter] [--dr4] [--dr4-date-cut] [--nss-flags DIR --nss NSS_CSV [--nss-type TYPE] [--dr4-errors]]
-  gaia-orbits at-solutions NSS_CSV EPOCH_DIR OUT_CSV [--dr4] [--dr4-date-cut] [--nss-flags DIR] [--no-jitter] [--nss-type TYPE] [--dr4-errors --nss NSS_CSV]
-  gaia-orbits inject NSS_CSV EPOCH_DIR OUT_CSV --nss-flags DIR --nss NSS_CSV [--nss-type TYPE] [--seeds K] [--limit N] [--local] [--threads N]
+  gaia-orbits orbit IDS_CSV EPOCH_DIR OUT_CSV [--max-period DAYS] [--threads N] [--exact-scan] [--no-jitter] [--dr4] [--dr4-date-cut] [--nss-flags DIR --nss NSS_CSV [--nss-type TYPE] [--dr4-errors] [--rv-from CSV[,CSV]]]
+  gaia-orbits at-solutions NSS_CSV EPOCH_DIR OUT_CSV [--dr4] [--dr4-date-cut] [--nss-flags DIR] [--no-jitter] [--nss-type TYPE] [--dr4-errors --nss NSS_CSV] [--rv-from CSV[,CSV]]
+  gaia-orbits inject NSS_CSV EPOCH_DIR OUT_CSV --nss-flags DIR --nss NSS_CSV [--nss-type TYPE] [--seeds K] [--limit N] [--local] [--threads N] [--null] [--no-jitter] [--dr4-errors] [--rv-from CSV[,CSV]]
+
+orbit, at-solutions and inject append to an OUT_CSV that exists (same
+header), skipping what it already holds: a stopped run resumes where it
+ended. Remove OUT_CSV to start again.
   gaia-orbits speed EPOCH_CSV... [--guard G] [--simd EXACT SERIES] [--table N]
   gaia-orbits kepler-accuracy";
 
@@ -51,6 +59,36 @@ fn median(mut v: Vec<f64>) -> f64 {
 fn robust(v: &[f64]) -> (f64, f64) {
     let m = median(v.to_vec());
     (m, 1.4826 * median(v.iter().map(|x| (x - m).abs()).collect()))
+}
+
+/// Radial velocities by source from `--rv-from` CSVs, as
+/// `scripts/reproduce_nss.py --rv-from` takes them: each file's
+/// `rv_used_in_astrometry` (an NSS table) or `radial_velocity`
+/// (gaia_source), the first file with a value for a source winning, and
+/// within a file its first row with one.
+fn rv_fallback(paths: &str) -> Result<HashMap<String, f64>> {
+    let mut rv = HashMap::new();
+    for path in paths.split(',') {
+        let mut reader = csv::Reader::from_path(path)?;
+        let header = reader.headers()?.clone();
+        let source = header.iter().position(|h| h == "source_id").ok_or_else(|| anyhow::anyhow!("{path}: no source_id"))?;
+        let col = header
+            .iter()
+            .position(|h| h == "rv_used_in_astrometry")
+            .or_else(|| header.iter().position(|h| h == "radial_velocity"))
+            .ok_or_else(|| anyhow::anyhow!("{path}: no rv_used_in_astrometry or radial_velocity"))?;
+        let mut here = HashMap::new();
+        for record in reader.records() {
+            let r = record?;
+            if let Some(v) = r[col].parse::<f64>().ok().filter(|v| v.is_finite()) {
+                here.entry(r[source].to_owned()).or_insert(v);
+            }
+        }
+        for (k, v) in here {
+            rv.entry(k).or_insert(v);
+        }
+    }
+    Ok(rv)
 }
 
 fn reproduce_command(args: &[String]) -> Result<()> {
@@ -179,6 +217,14 @@ impl Selection {
             let col = |name: &str| header.iter().position(|h| h == name).ok_or_else(|| anyhow::anyhow!("no {name} column"));
             let (source, kind) = (col("source_id")?, col("solution_type")?);
             let (rv, plx, pmra, pmdec) = (col("rv_used_in_astrometry").ok(), col("parallax")?, col("pmra")?, col("pmdec")?);
+            // A table with no radial velocity (nss_multiple_orbits) takes
+            // its sources' from --rv-from, as scripts/reproduce_nss.py does;
+            // a table with the column keeps its own, an empty one meaning
+            // none was used.
+            let fallback = match (rv, value("--rv-from")) {
+                (None, Some(paths)) => rv_fallback(&paths)?,
+                _ => HashMap::new(),
+            };
             let (tuwe, rescaled, jitter) = (col("tuwe").ok(), col("tuwe_uncertainty_rescaled").ok(), col("astrometric_jitter").ok());
             for record in reader.records() {
                 let r = record?;
@@ -190,7 +236,8 @@ impl Selection {
                     continue;
                 }
                 let num = |i: usize| r[i].parse::<f64>().ok().filter(|v| v.is_finite());
-                let perspective = match (rv.and_then(num), num(plx), num(pmra), num(pmdec)) {
+                let radial = rv.and_then(num).or_else(|| fallback.get(&r[source]).copied());
+                let perspective = match (radial, num(plx), num(pmra), num(pmdec)) {
                     (Some(radial_velocity), Some(parallax), Some(pmra), Some(pmdec)) => {
                         Some(epoch::Perspective { radial_velocity, parallax, pmra, pmdec })
                     }
@@ -237,10 +284,14 @@ impl Selection {
     }
 }
 
-/// `ln L` on our data of each archive orbit (Orbital or OrbitalAlternative
-/// rows of `NSS_CSV`, the first per source) with an epoch file: the jitter
-/// and linear parameters fitted at the archive's period, eccentricity and
-/// time of periastron (days from the reference epoch).
+/// `ln L` on our data of each archive solution (Orbital or
+/// OrbitalAlternative rows of `NSS_CSV`, or those of `--nss-type`, the
+/// first per source) with an epoch file: the jitter and linear parameters
+/// fitted at the archive's periods, eccentricities and times of periastron
+/// (days from the reference epoch), on the motion and with the orbits of
+/// its model (an acceleration or a jerk under the orbit; two orbits for
+/// OrbitalAlternativeMultiple, from `period2`, `eccentricity2`,
+/// `t_periastron2`); then the local ascent from there.
 fn at_solutions(args: &[String]) -> Result<()> {
     let (nss, dir, out) = (PathBuf::from(&args[0]), PathBuf::from(&args[1]), PathBuf::from(&args[2]));
     let jitter = !args.iter().any(|a| a == "--no-jitter");
@@ -249,9 +300,14 @@ fn at_solutions(args: &[String]) -> Result<()> {
     let header = reader.headers()?.clone();
     let col = |name: &str| header.iter().position(|h| h == name).ok_or_else(|| anyhow::anyhow!("no {name} column"));
     let (id, kind, period, e, tp) = (col("source_id")?, col("solution_type")?, col("period")?, col("eccentricity")?, col("t_periastron")?);
-    let mut file = std::io::BufWriter::new(std::fs::File::create(&out)?);
-    writeln!(file, "source_id,points,ln_l_archive_orbit,ln_l_ascended,period_ascended,eccentricity_ascended,t_periastron_ascended")?;
-    let mut seen = std::collections::HashSet::new();
+    let second = (col("period2").ok(), col("eccentricity2").ok(), col("t_periastron2").ok());
+    let (mut file, done) = resumable(
+        &out,
+        "source_id,points,ln_l_archive_orbit,ln_l_ascended,period_ascended,eccentricity_ascended,t_periastron_ascended,\
+         period2_ascended,eccentricity2_ascended,t_periastron2_ascended",
+        1,
+    )?;
+    let mut seen = HashSet::new();
     let offset = (REF_EPOCH - gaia_orbits::epoch::TIME_ZERO_YEAR) * gaia_orbits::epoch::DAYS_PER_YEAR;
     for record in reader.records() {
         let r = record?;
@@ -259,13 +315,23 @@ fn at_solutions(args: &[String]) -> Result<()> {
             Some(t) => r[kind] == **t,
             None => matches!(&r[kind], "Orbital" | "OrbitalAlternative"),
         };
-        if !wanted || !seen.insert(r[id].to_owned()) {
+        if !wanted || !seen.insert(r[id].to_owned()) || done.contains(&r[id]) {
             continue;
         }
         let path = dir.join(format!("{}.csv", &r[id]));
         let (Ok(p), Ok(ecc), Ok(t)) = (r[period].parse::<f64>(), r[e].parse::<f64>(), r[tp].parse::<f64>()) else {
             continue;
         };
+        let (motion, count) = model_of(&r[kind]);
+        let mut orbits = vec![(p, ecc, t + offset)];
+        if count == 2 {
+            let get = |c: Option<usize>| c.and_then(|i| r[i].parse::<f64>().ok());
+            let (Some(p2), Some(e2), Some(t2)) = (get(second.0), get(second.1), get(second.2)) else {
+                eprintln!("{}: no second orbit", &r[id]);
+                continue;
+            };
+            orbits.push((p2, e2, t2 + offset));
+        }
         if !path.exists() {
             continue;
         }
@@ -282,40 +348,56 @@ fn at_solutions(args: &[String]) -> Result<()> {
             }
         };
         // DR4 gives e = 0 for some; the ascent starts just inside (0, 1).
-        match orbit::ascent_from(&points, REF_EPOCH, jitter, (p, ecc, t + offset), DR4_PERIODS) {
-            Ok(a) => writeln!(
-                file,
-                "{},{},{},{},{},{},{}",
-                &r[id],
-                points.len(),
-                a.start,
-                a.end,
-                a.orbit.0,
-                a.orbit.1,
-                a.orbit.2 - offset
-            )?,
+        match orbit::ascent_from(&points, REF_EPOCH, jitter, motion, &orbits, DR4_PERIODS) {
+            Ok(a) => {
+                let (p1, e1, t1) = a.orbits[0];
+                let (p2, e2, t2) = a.orbits.get(1).map_or((f64::NAN, f64::NAN, f64::NAN), |o| (o.0, o.1, o.2 - offset));
+                writeln!(
+                    file,
+                    "{},{},{},{},{p1},{e1},{},{p2},{e2},{t2}",
+                    &r[id],
+                    points.len(),
+                    a.start,
+                    a.end,
+                    t1 - offset
+                )?;
+                file.flush()?;
+            }
             Err(err) => eprintln!("{}: {err}", &r[id]),
         }
     }
     Ok(())
 }
 
-/// Injection and recovery on the real observations: for each archive orbit
-/// of `NSS_CSV` with Thiele-Innes constants (the first per source of
-/// `--nss-type`, default OrbitalAlternative) and an epoch file, `--seeds`
-/// simulations of that orbit and astrometry at its own transits (times, scan
+/// Injection and recovery on the real observations: for each archive
+/// solution of `NSS_CSV` of `--nss-type` (default OrbitalAlternative; the
+/// first per source) with an epoch file, `--seeds` simulations of that
+/// solution's orbits and astrometry at its own transits (times, scan
 /// angles, parallax factors and errors, noise with its jitter), each fitted
-/// as `orbit` fits the real data. Writes the truth, the fit and its errors.
+/// as `orbit` fits the real data, with the same model. The orbits are the
+/// published Thiele-Innes constants, or for the binary pipeline's solutions
+/// (which publish Campbell elements only) the constants of the published
+/// Campbell elements (rustellar's `from_campbell`, the same convention:
+/// DR4's own constants for OrbitalAlternative are reproduced to 3e-13 of
+/// their errors). With `--dr4-errors` the errors already hold the published
+/// jitter, so none is added. With `--null` the orbits are left out (noise
+/// about the motion alone), for the false-positive rate. Writes the truth,
+/// the fit and its errors, the solution's published `significance` and the
+/// data's time span.
 fn inject_command(args: &[String]) -> Result<()> {
     let (nss, dir, out) = (PathBuf::from(&args[0]), PathBuf::from(&args[1]), PathBuf::from(&args[2]));
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
     let seeds: u64 = value("--seeds").map_or(Ok(2), |v| v.parse())?;
     let limit: usize = value("--limit").map_or(Ok(usize::MAX), |v| v.parse())?;
     let kind_wanted = value("--nss-type").map_or("OrbitalAlternative", String::as_str).to_owned();
+    let null = args.iter().any(|a| a == "--null");
+    let (motion, count) = model_of(&kind_wanted);
     let mut settings = Search::default();
     settings.local = args.iter().any(|a| a == "--local");
+    settings.jitter = !args.iter().any(|a| a == "--no-jitter");
     settings.periods = DR4_PERIODS;
     settings.circular_steps = Some(50_000);
+    settings.motion = motion;
     let threads = match value("--threads") {
         Some(v) => v.parse()?,
         None => std::thread::available_parallelism()?,
@@ -324,65 +406,132 @@ fn inject_command(args: &[String]) -> Result<()> {
     let offset = (REF_EPOCH - gaia_orbits::epoch::TIME_ZERO_YEAR) * gaia_orbits::epoch::DAYS_PER_YEAR;
     let mut reader = csv::Reader::from_path(&nss)?;
     let header = reader.headers()?.clone();
-    let col = |name: &str| header.iter().position(|h| h == name).ok_or_else(|| anyhow::anyhow!("no {name} column"));
-    let names = [
-        "source_id", "solution_type", "period", "eccentricity", "t_periastron", "a_thiele_innes", "b_thiele_innes",
-        "f_thiele_innes", "g_thiele_innes", "parallax", "pmra", "pmdec", "astrometric_jitter",
-    ];
-    let idx: Vec<usize> = names.iter().map(|n| col(n)).collect::<Result<_>>()?;
-    let mut file = std::io::BufWriter::new(std::fs::File::create(&out)?);
+    let col = |name: &str| header.iter().position(|h| h == name);
+    let need = |name: &str| col(name).ok_or_else(|| anyhow::anyhow!("no {name} column"));
+    let (id, kind) = (need("source_id")?, need("solution_type")?);
     let fitted = ["period", "eccentricity", "semi_major_axis", "inclination", "parallax", "pmra", "pmdec", "jitter"];
-    write!(file, "source_id,seed,points,false_alarm_probability,flat,ln_l_truth,ln_l_keplerian,bic_single,bic_acceleration,bic_jerk,bic_keplerian")?;
+    let mut head = String::from(
+        "source_id,seed,null,points,baseline_days,significance,false_alarm_probability,flat,ln_l_truth,ln_l_keplerian,\
+         bic_single,bic_acceleration,bic_jerk,bic_keplerian",
+    );
     for n in fitted {
-        write!(file, ",{n}_true,{n},{n}_error")?;
+        head.push_str(&format!(",{n}_true,{n},{n}_error"));
     }
-    writeln!(file)?;
-    let mut seen = std::collections::HashSet::new();
+    head.push_str(",period2_true,period2,eccentricity2_true,eccentricity2");
+    let (mut file, finished) = resumable(&out, &head, 2)?;
+    let mut seen = HashSet::new();
     let mut done = 0;
     for record in reader.records() {
         let r = record?;
-        if r[idx[1]] != *kind_wanted || !seen.insert(r[idx[0]].to_owned()) {
+        if r[kind] != *kind_wanted || !seen.insert(r[id].to_owned()) {
             continue;
         }
         if done >= limit {
             break;
         }
-        let num = |k: usize| r[idx[k]].parse::<f64>().ok().filter(|v| v.is_finite());
-        let parsed: Option<Vec<f64>> = (2..13).map(num).collect();
-        let Some(v) = parsed else { continue };
-        let path = dir.join(format!("{}.csv", &r[idx[0]]));
+        // The binary pipeline's solutions with fewer than 12 parameters
+        // (circular or face-on fits; Arenou et al. 2026, Sect. 2.5.2) are
+        // left out, as in the comparison (scripts/compare_headline.py).
+        if matches!(&r[kind], "Orbital" | "OrbitalPoorlyConstrained") {
+            let bits = col("bit_index").and_then(|i| r[i].parse::<u64>().ok()).ok_or_else(|| anyhow::anyhow!("no bit_index"))?;
+            if bits.count_ones() < 13 {
+                continue;
+            }
+        }
+        let num = |name: &str| col(name).and_then(|i| r[i].parse::<f64>().ok()).filter(|v| v.is_finite());
+        // An orbit from its Thiele-Innes constants, else its Campbell elements.
+        let orbit_of = |suffix: &str| -> Option<orbit::TruthOrbit> {
+            let get = |name: &str| num(&format!("{name}{suffix}"));
+            let (period, periastron) = (get("period")?, get("t_periastron")? + offset);
+            let eccentricity = get("eccentricity").unwrap_or(0.0);
+            let ti: Option<Vec<f64>> = ["a", "b", "f", "g"].iter().map(|c| get(&format!("{c}_thiele_innes"))).collect();
+            let thiele_innes = match ti {
+                Some(t) => [t[0], t[1], t[2], t[3]],
+                None => rustellar::orbit::AstrometricOrbit::from_campbell(
+                    period,
+                    eccentricity,
+                    periastron,
+                    get("semi_major_axis")?,
+                    get("inclination")?.to_radians(),
+                    get("arg_periastron").unwrap_or(0.0).to_radians(),
+                    get("pos_ascending_node")?.to_radians(),
+                )
+                .ok()?
+                .thiele_innes(),
+            };
+            Some(orbit::TruthOrbit { period, eccentricity, periastron, thiele_innes })
+        };
+        let Some(first) = orbit_of("") else { continue };
+        let second = if count == 2 {
+            let Some(o) = orbit_of("2") else { continue };
+            Some(o)
+        } else {
+            None
+        };
+        let (Some(parallax), Some(pmra), Some(pmdec)) = (num("parallax"), num("pmra"), num("pmdec")) else { continue };
+        let path = dir.join(format!("{}.csv", &r[id]));
         if !path.exists() {
             continue;
         }
         let ccds = epoch::read(&path)?;
-        let Ok(Some(points)) = selection.points(&r[idx[0]], Some(&kind_wanted), &ccds) else { continue };
+        let Ok(Some(points)) = selection.points(&r[id], Some(&kind_wanted), &ccds) else { continue };
         let truth = orbit::Truth {
-            period: v[0],
-            eccentricity: v[1],
-            periastron: v[2] + offset,
-            thiele_innes: [v[3], v[4], v[5], v[6]],
-            parallax: v[7],
-            proper_motion: (v[8], v[9]),
-            jitter: v[10],
+            period: first.period,
+            eccentricity: first.eccentricity,
+            periastron: first.periastron,
+            thiele_innes: first.thiele_innes,
+            parallax,
+            proper_motion: (pmra, pmdec),
+            acceleration: (num("acceleration_ra").unwrap_or(0.0), num("acceleration_dec").unwrap_or(0.0)),
+            jerk: (num("derivative_acceleration_ra").unwrap_or(0.0), num("derivative_acceleration_dec").unwrap_or(0.0)),
+            second,
+            // With --dr4-errors the errors already hold the published jitter.
+            jitter: if selection.dr4_errors { 0.0 } else { num("astrometric_jitter").unwrap_or(0.0) },
         };
-        let Ok(campbell) = truth.campbell() else { continue };
+        let truth = if null { truth.without_orbits() } else { truth };
+        let Ok(campbell) = (if null { Ok([0.0; 4]) } else { truth.campbell() }) else { continue };
         done += 1;
+        let significance = num("significance").unwrap_or(f64::NAN);
+        let baseline = points.time.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - points.time.iter().copied().fold(f64::INFINITY, f64::min);
+        // Each simulation's noise from its source and seed alone, so any
+        // subset or order of sources (and a resumed run) draws the same;
+        // the null simulations draw apart from the orbits'.
+        let source: u64 = r[id].parse()?;
+        let stream = if null { 0x5851_F42D_4C95_7F2D } else { 0 };
         for seed in 0..seeds {
-            let sim = orbit::simulate(&points, REF_EPOCH, &truth, seed + 1_000 * done as u64);
-            let s = match orbit::solve(&sim, REF_EPOCH, &settings, threads) {
+            if finished.contains(&format!("{},{seed}", &r[id])) {
+                continue;
+            }
+            let draw = source.wrapping_add(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ stream;
+            let sim = orbit::simulate(&points, REF_EPOCH, &truth, draw);
+            let solved = if count == 2 {
+                orbit::solve_two(&sim, REF_EPOCH, &settings, threads)
+            } else {
+                orbit::solve(&sim, REF_EPOCH, &settings, threads)
+            };
+            let s = match solved {
                 Ok(s) => s,
                 Err(err) => {
-                    eprintln!("{} seed {seed}: {err}", &r[idx[0]]);
+                    eprintln!("{} seed {seed}: {err}", &r[id]);
                     continue;
                 }
             };
-            let ln_truth = orbit::log_likelihood_at(&sim, REF_EPOCH, settings.jitter, (truth.period, truth.eccentricity, truth.periastron))
-                .unwrap_or(f64::NAN);
+            let ln_truth = orbit::log_likelihood_at(&sim, REF_EPOCH, settings.jitter, motion, &truth.shapes()).unwrap_or(f64::NAN);
             let bic = s.bic(settings.jitter);
             write!(
                 file,
-                "{},{seed},{},{},{},{ln_truth},{},{},{},{},{}",
-                &r[idx[0]], s.points, s.false_alarm_probability, s.flat, s.log_likelihood[3], bic[0], bic[1], bic[2], bic[3]
+                "{},{seed},{},{},{baseline},{significance},{},{},{ln_truth},{},{},{},{},{}",
+                &r[id],
+                u8::from(null),
+                s.points,
+                s.false_alarm_probability,
+                s.flat,
+                s.log_likelihood[3],
+                bic[0],
+                bic[1],
+                bic[2],
+                bic[3]
             )?;
             let pairs = [
                 (truth.period, s.period),
@@ -397,10 +546,12 @@ fn inject_command(args: &[String]) -> Result<()> {
             for (t, fit) in pairs {
                 write!(file, ",{t},{},{}", fit.value, fit.error)?;
             }
-            writeln!(file)?;
+            let (p2t, e2t) = truth.second.map_or((f64::NAN, f64::NAN), |o| (o.period, o.eccentricity));
+            let [p2, e2, ..] = s.second.unwrap_or([f64::NAN; 7]);
+            writeln!(file, ",{p2t},{p2},{e2t},{e2}")?;
+            file.flush()?;
         }
-        file.flush()?;
-        eprintln!("{done}: {}", &r[idx[0]]);
+        eprintln!("{done}: {}", &r[id]);
     }
     Ok(())
 }
@@ -419,6 +570,14 @@ fn orbit_command(args: &[String]) -> Result<()> {
         settings.periods = DR4_PERIODS;
         settings.circular_steps = Some(50_000);
     }
+    // The model of --nss-type: the motion under the orbits, and one or two
+    // orbits.
+    let kind = args.iter().position(|a| a == "--nss-type").and_then(|i| args.get(i + 1));
+    let (motion, count) = kind.map_or((Motion::Linear, 1), |k| model_of(k));
+    settings.motion = motion;
+    if let Some(i) = args.iter().position(|a| a == "--starts") {
+        settings.starts = args.get(i + 1).ok_or_else(|| anyhow::anyhow!(USAGE))?.parse()?;
+    }
     if let Some(i) = args.iter().position(|a| a == "--max-period") {
         settings.periods.1 = args.get(i + 1).ok_or_else(|| anyhow::anyhow!(USAGE))?.parse()?;
     }
@@ -429,20 +588,24 @@ fn orbit_command(args: &[String]) -> Result<()> {
     let mut reader = csv::Reader::from_path(&ids)?;
     let column = reader.headers()?.iter().position(|h| h == "source_id").ok_or_else(|| anyhow::anyhow!("no source_id column"))?;
     let sources: Vec<String> = reader.records().map(|r| r.map(|r| r[column].to_owned())).collect::<Result<_, _>>()?;
-    let mut file = std::io::BufWriter::new(std::fs::File::create(&out)?);
     let names = [
         "period", "eccentricity", "t_periastron", "semi_major_axis", "inclination",
         "arg_periastron", "pos_ascending_node", "parallax", "pmra", "pmdec",
     ];
-    write!(
-        file,
-        "source_id,points,reduced_chi2,delta_chi2,periodogram_period,seconds,flat,visibility_periods,circular_period,false_alarm_probability,jitter_single,ln_l_single,ln_l_acceleration,ln_l_jerk,ln_l_keplerian,bic_single,bic_acceleration,bic_jerk,bic_keplerian"
-    )?;
+    let mut header = String::from(
+        "source_id,points,reduced_chi2,delta_chi2,periodogram_period,seconds,flat,visibility_periods,circular_period,false_alarm_probability,jitter_single,ln_l_single,ln_l_acceleration,ln_l_jerk,ln_l_keplerian,bic_single,bic_acceleration,bic_jerk,bic_keplerian",
+    );
     for n in names.iter().chain(&["jitter"]) {
-        write!(file, ",{n},{n}_error")?;
+        header.push_str(&format!(",{n},{n}_error"));
     }
-    writeln!(file)?;
+    // A two-orbit solution's second orbit, and ln L of the single orbit it
+    // started from (empty columns otherwise).
+    header.push_str(",keplerian_parameters,ln_l_one_orbit,period2,eccentricity2,t_periastron2,semi_major_axis2,inclination2,arg_periastron2,pos_ascending_node2");
+    let (mut file, done) = resumable(&out, &header, 1)?;
     for source in sources {
+        if done.contains(&source) {
+            continue;
+        }
         let path = dir.join(format!("{source}.csv"));
         if !path.exists() {
             eprintln!("{source}: no epoch file");
@@ -461,7 +624,12 @@ fn orbit_command(args: &[String]) -> Result<()> {
             }
         };
         let start = std::time::Instant::now();
-        let s = match orbit::solve(&points, REF_EPOCH, &settings, threads) {
+        let solved = if count == 2 {
+            orbit::solve_two(&points, REF_EPOCH, &settings, threads)
+        } else {
+            orbit::solve(&points, REF_EPOCH, &settings, threads)
+        };
+        let s = match solved {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("{source}: {e}");
@@ -498,7 +666,12 @@ fn orbit_command(args: &[String]) -> Result<()> {
         for v in values.iter().chain([&s.jitter]) {
             write!(file, ",{},{}", v.value, v.error)?;
         }
+        write!(file, ",{},{}", s.keplerian_parameters, s.log_likelihood_one_orbit)?;
+        for v in s.second.unwrap_or([f64::NAN; 7]) {
+            write!(file, ",{v}")?;
+        }
         writeln!(file)?;
+        file.flush()?;
         println!(
             "{source}: P {:.2} +- {:.2} d, e {:.4} +- {:.4}, a {:.3} +- {:.3} mas, i {:.2}, w {:.2}, W {:.2}, plx {:.4} +- {:.4}; jitter {:.3}; FAP {:.2e}; chi2/dof {:.2}; {seconds:.1} s",
             s.period.value, s.period.error, s.eccentricity.value, s.eccentricity.error,

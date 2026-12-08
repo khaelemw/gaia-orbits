@@ -1,5 +1,6 @@
 mod epoch;
 mod orbit;
+mod output;
 mod reproduce;
 
 use crate::epoch::{Ccd, DAYS_PER_YEAR, TIME_ZERO_YEAR, tangent_plane};

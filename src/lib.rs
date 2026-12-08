@@ -2,6 +2,7 @@
 
 pub mod epoch;
 pub mod orbit;
+pub mod output;
 pub mod reproduce;
 pub mod speed;
 
