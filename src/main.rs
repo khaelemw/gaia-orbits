@@ -12,7 +12,7 @@ use gaia_orbits::reproduce::{self, NAMES};
 
 const USAGE: &str = "usage:
   gaia-orbits reproduce SAMPLE_CSV EPOCH_DIR OUT_CSV [--per-transit] [--excess-noise] [--dr4]
-  gaia-orbits orbit IDS_CSV EPOCH_DIR OUT_CSV [--max-period DAYS] [--threads N] [--exact-scan] [--no-jitter] [--dr4] [--dr4-date-cut] [--nss-flags DIR --nss NSS_CSV [--nss-type TYPE] [--dr4-errors] [--rv-from CSV[,CSV]]]
+  gaia-orbits orbit IDS_CSV EPOCH_DIR OUT_CSV [--max-period DAYS] [--starts N] [--trial-starts N] [--threads N] [--exact-scan] [--no-jitter] [--dr4] [--dr4-date-cut] [--nss-flags DIR --nss NSS_CSV [--nss-type TYPE] [--dr4-errors] [--rv-from CSV[,CSV]]]
   gaia-orbits at-solutions NSS_CSV EPOCH_DIR OUT_CSV [--dr4] [--dr4-date-cut] [--nss-flags DIR] [--no-jitter] [--nss-type TYPE] [--dr4-errors --nss NSS_CSV] [--rv-from CSV[,CSV]]
   gaia-orbits inject NSS_CSV EPOCH_DIR OUT_CSV --nss-flags DIR --nss NSS_CSV [--nss-type TYPE] [--seeds K] [--limit N] [--local] [--threads N] [--null] [--no-jitter] [--dr4-errors] [--rv-from CSV[,CSV]]
 
@@ -577,6 +577,9 @@ fn orbit_command(args: &[String]) -> Result<()> {
     settings.motion = motion;
     if let Some(i) = args.iter().position(|a| a == "--starts") {
         settings.starts = args.get(i + 1).ok_or_else(|| anyhow::anyhow!(USAGE))?.parse()?;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--trial-starts") {
+        settings.trial_starts = args.get(i + 1).ok_or_else(|| anyhow::anyhow!(USAGE))?.parse()?;
     }
     if let Some(i) = args.iter().position(|a| a == "--max-period") {
         settings.periods.1 = args.get(i + 1).ok_or_else(|| anyhow::anyhow!(USAGE))?.parse()?;

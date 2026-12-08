@@ -47,6 +47,9 @@ pub struct Search {
     /// Highest distinct peaks of the eccentric periodogram the refinement
     /// starts from (and the circular one's best).
     pub starts: usize,
+    /// Highest distinct trials of the eccentric periodogram, peaks or not,
+    /// the single-orbit refinement also starts from.
+    pub trial_starts: usize,
     /// Refine locally, as the DR4 exoplanet pipeline (Sahlmann et al. 2026,
     /// Sect. 3.3: "a local maximum-likelihood fit with starting values
     /// determined from those estimates"): a damped Newton ascent from the
@@ -148,12 +151,25 @@ pub fn log_likelihood_at(points: &Points, ref_epoch: f64, jitter: bool, motion: 
 #[must_use]
 pub fn peaks_of(power: &[f64], periods: &[f64], count: usize) -> Vec<usize> {
     let n = power.len();
-    let mut maxima: Vec<usize> = (0..n)
+    let maxima: Vec<usize> = (0..n)
         .filter(|&k| (k == 0 || power[k] >= power[k - 1]) && (k + 1 == n || power[k] >= power[k + 1]))
         .collect();
-    maxima.sort_by(|&a, &b| power[b].total_cmp(&power[a]));
+    highest_distinct(maxima, power, periods, count)
+}
+
+/// The indices of the `count` highest trials of `power` over `periods`,
+/// local maxima or not, each more than 5% in period from a higher one kept:
+/// starts along a broad peak or plateau, where the likelihood's maximum
+/// need not be at the periodogram's.
+#[must_use]
+pub fn trials_of(power: &[f64], periods: &[f64], count: usize) -> Vec<usize> {
+    highest_distinct((0..power.len()).collect(), power, periods, count)
+}
+
+fn highest_distinct(mut candidates: Vec<usize>, power: &[f64], periods: &[f64], count: usize) -> Vec<usize> {
+    candidates.sort_by(|&a, &b| power[b].total_cmp(&power[a]));
     let mut kept: Vec<usize> = Vec::new();
-    for k in maxima {
+    for k in candidates {
         if kept.len() == count {
             break;
         }
@@ -192,6 +208,7 @@ impl Default for Search {
             jitter: true,
             circular_steps: None,
             starts: 3,
+            trial_starts: 10,
             local: false,
             motion: Motion::Linear,
         }
@@ -987,12 +1004,21 @@ pub fn solve(points: &Points, ref_epoch: f64, settings: &Search, threads: NonZer
 
     // Multi-start: the refinement from each of the eccentric periodogram's
     // highest distinct peaks (local maxima over period, more than 5% apart)
-    // and from the circular one's, each also from near-circular, keeping the
-    // highest likelihood.
+    // and from its highest distinct trials (peaks or not: beyond the time
+    // span the likelihood is a near-flat ridge in period, its maximum off
+    // the periodogram's peaks), and from the circular one's, each also from
+    // near-circular, keeping the highest likelihood.
     let clock = std::time::Instant::now();
     let bounds = Bounds::of(settings, (ref_epoch - TIME_ZERO_YEAR) * DAYS_PER_YEAR);
     let f = |u: [f64; 3]| objective(&base, jitter, &bounds, u);
-    let mut starts: Vec<(f64, f64, f64)> = peaks_of(result.delta_chi_squared(), &periods, settings.starts)
+    let power = result.delta_chi_squared();
+    let mut indices = peaks_of(power, &periods, settings.starts);
+    for k in trials_of(power, &periods, settings.trial_starts) {
+        if !indices.contains(&k) {
+            indices.push(k);
+        }
+    }
+    let mut starts: Vec<(f64, f64, f64)> = indices
         .into_iter()
         .map(|k| (periods[k], result.eccentricities()[k], result.times_of_periastron()[k]))
         .collect();

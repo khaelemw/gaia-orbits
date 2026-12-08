@@ -111,6 +111,20 @@ fn peaks_are_distinct_local_maxima() {
     assert_eq!(peaks_of(&power, &periods, 1), vec![2]);
 }
 
+#[test]
+fn trials_are_distinct_highest_trials() {
+    use crate::orbit::trials_of;
+    use crate::orbit::peaks_of;
+    // Periods 3% apart: a trial is kept only more than 5% (two steps) from
+    // every higher one kept. Trial 4 is on the slope of the peak at 2: kept
+    // as a trial, not a peak.
+    let periods: Vec<f64> = (0..10).map(|k| 100.0 * 1.03f64.powi(k)).collect();
+    let power = [1.0, 2.0, 9.0, 8.5, 8.0, 7.5, 1.0, 1.0, 3.0, 2.0];
+    assert_eq!(trials_of(&power, &periods, 4), vec![2, 4, 8, 0]);
+    assert_eq!(trials_of(&power, &periods, 2), vec![2, 4]);
+    assert_eq!(peaks_of(&power, &periods, 4), vec![2, 8]);
+}
+
 /// Along-scan points of a star with several orbits and an acceleration
 /// (mas/yr^2), as [`simulate`].
 fn simulate_many(orbits: &[AstrometricOrbit], acceleration: [f64; 2], noise: f64, seed: u64) -> Points {
