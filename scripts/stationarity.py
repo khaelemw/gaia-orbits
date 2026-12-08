@@ -20,7 +20,12 @@ z = delta / sqrt(diag (J^T W J)^-1). Two weightings are tested:
 
 The published jitter is also compared with the maximum-likelihood jitter of
 the published residuals (the s that maximises
--1/2 sum[r^2 / (sigma^2 + s^2) + ln(sigma^2 + s^2)]).
+-1/2 sum[r^2 / (sigma^2 + s^2) + ln(sigma^2 + s^2)]), and with the rule
+that sets chi^2 with s in quadrature to its median: the Wilson-Hilferty
+goodness of fit (Wilson & Hilferty 1931; DR4's `gof`) of that chi^2 with
+n - k degrees of freedom, zero where the rule holds, is reported, and for
+s = 0 the published gof (of chi^2 without a jitter), which the rule leaves
+at or below zero.
 
 Solutions with fewer orbital parameters than the full seven (bit_index with a
 fixed eccentricity, k = 10) are skipped: the four Thiele-Innes directions are
@@ -91,6 +96,8 @@ def main():
     a = p.parse_args()
     nss = pd.concat([pd.read_csv(x).assign(table=os.path.basename(x)) for x in a.nss.split(",")], ignore_index=True)
     nss = nss[nss.solution_type.isin(a.types.split(","))]
+    # A source listed twice among the candidates appears twice in the join.
+    nss = nss.drop_duplicates(["source_id", "solution_id", "solution_type", "table"])
     out = []
     for i, r in enumerate(nss.itertuples()):
         if a.limit and i >= a.limit:
@@ -114,11 +121,14 @@ def main():
         jit = 0.0 if np.isnan(jit) else jit
         res = w - R.model(r, t, psi, f) - R.perspective(r, t, psi, f)
         j = design(r, t, psi, f)
+        k = R.EXOPLANET_K[r.solution_type] if exoplanet else R.fitted(r.bit_index)
+        chi2_jit = float(np.sum(res**2 / (s**2 + jit**2)))
         out.append({
             "source_id": r.source_id, "solution_type": r.solution_type,
             "pipeline": "exoplanet" if exoplanet else "binary", "transits": len(t),
             "jitter": jit, "jitter_ml_at_published": ml_jitter(res, s),
             "z_errors_only": step_z(j, res, s**2), "z_with_jitter": step_z(j, res, s**2 + jit**2),
+            "k": k, "gof_published": R.value(r, "gof"), "gof_chi2_with_jitter": R.gof_of(chi2_jit, len(t) - k),
         })
     d = pd.DataFrame(out)
     d.to_csv(a.out, index=False)
@@ -131,6 +141,12 @@ def main():
         dj = (jz.jitter_ml_at_published - jz.jitter).abs()
         if len(jz):
             print(f"  |ML jitter at published - published| median {dj.median():.2e}, 99% {dj.quantile(0.99):.2e} mas")
+            f = jz.gof_chi2_with_jitter.abs()
+            print(f"  jitter > 0: |Wilson-Hilferty gof of chi^2 with the jitter| < 0.002 for {(f < 0.002).sum()} "
+                  f"of {len(jz)} ({(f < 0.002).mean():.2%}); median {f.median():.2e}, max {f.max():.2e}")
+        z0 = g[g.jitter == 0]
+        if len(z0) and pipe == "binary":
+            print(f"  jitter = 0: published gof <= 0 for {(z0.gof_published <= 1e-9).sum()} of {len(z0)}")
 
 
 if __name__ == "__main__":
