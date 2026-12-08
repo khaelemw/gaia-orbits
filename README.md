@@ -13,8 +13,10 @@ For the sources of `gaiadr4.gaia_exoplanet_candidates` this code
 2. finds which objective each DR4 pipeline's solutions are stationary
    points of;
 3. searches each solution's own data blind with that pipeline's objective
-   and compares the maximum with DR4's (same data, same likelihood), with a
-   local ascent from each DR4 solution;
+   and model (one orbit; an orbit on an acceleration or a jerk; or two
+   orbits, fitted jointly with rustellar-orbit's known orbits) and compares
+   the maximum with DR4's (same data, same likelihood), with a local ascent
+   from each DR4 solution;
 4. checks the likelihoods with an independent numpy implementation and the
    maxima with [kepmodel](https://gitlab.unige.ch/delisle/kepmodel);
 5. calibrates the search and its errors by injecting DR4 orbits into their
@@ -55,7 +57,24 @@ python -I scripts/plot_headline.py data/results/final/reproduce.csv data/results
 `run_headline.sh` writes every table behind the results and a
 `MANIFEST.txt` with the code versions and the SHA-256 of every input and
 output; `run_cross_check.sh` writes `MANIFEST_kepmodel.txt`. The search and
-the Monte Carlo use fixed seeds, so a rerun gives identical files.
+the Monte Carlo use fixed seeds (each injection's from its source and seed
+alone), so a rerun gives identical files.
+
+### Stopping and resuming
+
+The full run takes many hours. Stop it at any point (Ctrl-C, closing the
+window, shutting down) and run the same command again to carry on:
+
+- each step marks itself done in `OUT_DIR/.done` and is skipped on a
+  rerun;
+- `orbit`, `at-solutions` and `inject` append to an output that exists,
+  skipping the sources (and seeds) already in it and cutting off a row
+  stopped mid-write, so they carry on from the last completed source and
+  give the same rows as an uninterrupted run;
+- a stopped Python step is redone from its start (minutes, not hours).
+
+Sleep or hibernation pause the run with no action needed. To start again,
+remove `OUT_DIR`; after changing the code, use a new `OUT_DIR`.
 
 ## The data, as read here
 
@@ -70,7 +89,10 @@ the Monte Carlo use fixed seeds, so a rerun gives identical files.
   `1/sigma^2`, error `W^-1/2`), the scan angle from the weighted mean of
   its sine and cosine; time `obs_time_tcb + obs_time_bary_corr`, counted
   from J2017.5; the first-order perspective acceleration removed with the
-  solution's `rv_used_in_astrometry`.
+  solution's `rv_used_in_astrometry`. `nss_multiple_orbits` gives no
+  radial velocity; for its solutions the source's `nss_two_body_orbit` one
+  is used, else `gaia_source.radial_velocity` (`--rv-from`), which
+  reproduces their published statistics.
 - The binary pipeline (`Orbital`, `OrbitalPoorlyConstrained`) multiplies
   errors by `tuwe` where `tuwe_uncertainty_rescaled`, and its solutions are
   stationary for weights `1/(sigma^2 + s^2)` with its published jitter `s`;
@@ -80,14 +102,13 @@ the Monte Carlo use fixed seeds, so a rerun gives identical files.
 ## Layout
 
 - `src/`: the Rust code (`epoch.rs` reads and bins the epoch data,
-  `orbit.rs` the search, ascent, Monte Carlo and injection, `main.rs` the
-  commands); tests in `src/tests/`.
+  `orbit.rs` the search, ascent, Monte Carlo and injection, `output.rs`
+  resumable outputs, `main.rs` the commands); tests in `src/tests/`.
 - `scripts/`: the numpy reproduction and verification, comparisons,
   masses, kepmodel cross-check, figure and the data fetchers.
 - `fetch/`: a page-level reader of the golden-sample Parquet files.
 - `gpu/`, `src/speed/`, `SPEED.md`: speed experiments for the periodogram.
 - `comparison/`: orbitize! on the DR4 pre-release, for timing.
-- `paper/`: the research note's draft.
 
 ## Licence, citation, AI use
 

@@ -16,6 +16,14 @@ with fewer than 12 parameters (circular or face-on fits, Sect. 2.5.2) are
 left out: our orbit frees what they hold fixed. The binary pipeline searched
 periods above 10 d only (Sect. 2.5.2), which is reported.
 
+The exoplanet pipeline's other Keplerian models (Sahlmann et al. 2026,
+Table 1) are compared the same way, each with its own model in both fits:
+OrbitalAlternativeAcceleration and OrbitalAlternativeJerk (an acceleration or
+a jerk under the orbit), and OrbitalAlternativeMultiple (two orbits). For two
+orbits, ours and DR4's are each taken in increasing period and compared in
+that order; the parameters compared are the shorter-period orbit's, and the
+longer one's period and eccentricity are reported alongside.
+
 NSS_CSV: gaiadr4.nss_two_body_orbit for the candidates (scripts/nss_orbits.py
 --candidates). FITS_CSV: `gaia-orbits orbit --nss-flags ... --nss-type
 OrbitalAlternative` output. AT_CSV: `gaia-orbits at-solutions` with the same
@@ -45,8 +53,26 @@ import sys
 # see the reproduction).
 TOL = 0.01
 MODELS = ["single", "acceleration", "jerk", "keplerian"]
-# Free parameters with the jitter (Sahlmann et al. 2026, Table 1).
+# Free parameters with the jitter (Sahlmann et al. 2026, Table 1); the
+# Keplerian model's is the fit's own (13, 15, 17 or 20).
 PARAMETERS = {"single": 6, "acceleration": 8, "jerk": 10, "keplerian": 13}
+TWO_ORBITS = "OrbitalAlternativeMultiple"
+# The orbit's columns that the second orbit has with a 2 after the name.
+ORBIT_COLUMNS = ("period", "eccentricity", "t_periastron", "semi_major_axis", "inclination", "arg_periastron",
+                 "pos_ascending_node")
+
+
+def by_period(d):
+    """A two-orbit DR4 row with its orbits in increasing period."""
+    if number(d.get("period2")) is None or number(d["period"]) <= number(d["period2"]):
+        return d
+    d = dict(d)
+    for c in ORBIT_COLUMNS:
+        for suffix in ("", "_error"):
+            a, b = c + suffix, c + "2" + suffix
+            if a in d and b in d:
+                d[a], d[b] = d[b], d[a]
+    return d
 
 
 def number(x):
@@ -71,7 +97,10 @@ def preferred(r):
     only where the circular periodogram's FAP < 0.5."""
     vis = int(r["visibility_periods"])
     fap = number(r["false_alarm_probability"])
-    allowed = [m for m in MODELS if vis >= PARAMETERS[m] + 2]
+    k = dict(PARAMETERS)
+    if number(r.get("keplerian_parameters")) is not None:
+        k["keplerian"] = int(float(r["keplerian_parameters"])) + 1
+    allowed = [m for m in MODELS if vis >= k[m] + 2]
     if fap is None or fap >= 0.5:
         allowed = [m for m in allowed if m != "keplerian"]
     scored = [(number(r[f"bic_{m}"]), m) for m in allowed if number(r[f"bic_{m}"]) is not None]
@@ -85,8 +114,11 @@ PERIODS = (1.0, 50_000.0)
 def at_boundary(r):
     """Our orbit at an edge of the parameter space: e > 0.99, or the period
     within 0.1% of the searched range's ends."""
-    p = r["period_ours"]
-    return r["eccentricity_ours"] > 0.99 or p <= PERIODS[0] * 1.001 or p >= PERIODS[1] * 0.999
+    edge = False
+    for p, e in ((r["period_ours"], r["eccentricity_ours"]), (r.get("period2_ours"), r.get("eccentricity2_ours"))):
+        if p is not None and e is not None:
+            edge = edge or e > 0.99 or p <= PERIODS[0] * 1.001 or p >= PERIODS[1] * 0.999
+    return edge
 
 
 def quantiles(v, qs=(0.05, 0.16, 0.5, 0.84, 0.95)):
@@ -107,7 +139,7 @@ def main():
     nss = {}
     for r in csv.DictReader(open(nss_path, newline="")):
         if r["solution_type"] == kind:
-            nss.setdefault(r["source_id"], r)
+            nss.setdefault(r["source_id"], by_period(r) if kind == TWO_ORBITS else r)
     fits, at = rows(fits_paths), rows(at_paths)
     per_source = []
     counts = {"dr4_solutions": len(nss), "refit": 0, "no_refit": 0, "no_dr4_likelihood": 0}
@@ -145,6 +177,14 @@ def main():
             "fap": number(f["false_alarm_probability"]), "preferred": None if binary else preferred(f),
             "flat": f["flat"],
         }
+        if kind == TWO_ORBITS:
+            p2o, p2d = number(f.get("period2")), number(d.get("period2"))
+            row.update({"period2_dr4": p2d, "period2_ours": p2o,
+                        "period2_ratio": p2o / p2d if None not in (p2o, p2d) else None,
+                        "eccentricity2_dr4": number(d.get("eccentricity2")),
+                        "eccentricity2_ours": number(f.get("eccentricity2")),
+                        "delta_ln_l_one_orbit": None if number(f.get("ln_l_one_orbit")) is None
+                        else ln_ours - number(f["ln_l_one_orbit"])})
         for ours, theirs in [("period", "period"), ("eccentricity", "eccentricity"),
                              ("semi_major_axis", "semi_major_axis"), ("parallax", "parallax"),
                              ("inclination", "inclination")]:
@@ -163,6 +203,9 @@ def main():
     same = by["same"]
     summary["same_maximum"] = {
         "period_within_0.1pct": sum(abs(r["period_ratio"] - 1) < 1e-3 for r in same),
+        **({"both_periods_within_0.1pct": sum(abs(r["period_ratio"] - 1) < 1e-3 and r["period2_ratio"] is not None
+                                              and abs(r["period2_ratio"] - 1) < 1e-3 for r in same)}
+           if kind == TWO_ORBITS else {}),
         "eccentricity_within_0.01": sum(abs(r["eccentricity_ours"] - r["eccentricity_dr4"]) < 0.01 for r in same),
     }
     if not binary:
