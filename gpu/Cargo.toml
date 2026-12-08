@@ -1,0 +1,13 @@
+[package]
+name = "gaia-orbits-gpu"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cuda-13020", "dynamic-loading"] }
+gaia-orbits = { path = ".." }
+wide = "1.7.1"
+
+[workspace]

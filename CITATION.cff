@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "gaia-orbits: reproducing and refitting Gaia DR4 orbital solutions from the epoch astrometry"
+type: software
+authors:
+  - family-names: Watt
+    given-names: Khaelem
+license:
+  - MIT
+  - Apache-2.0
+repository-code: "https://github.com/khaelemw/gaia-orbits"
+keywords:
+  - Gaia DR4
+  - astrometry
+  - exoplanets
+  - binary stars
+  - orbit fitting

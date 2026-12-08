@@ -1,0 +1,5 @@
+kepmodel==1.0.9
+kepderiv==1.0.10
+spleaf==2.1.20
+numpy==2.5.5
+scipy==1.18.1
