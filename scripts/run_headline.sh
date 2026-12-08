@@ -156,7 +156,10 @@ masses() {
 }
 step masses masses
 
-# 8. The manifest: code versions, inputs' checksums, outputs' checksums.
+# 8. Checks of the search's starts on these outputs (scripts/search_checks.sh).
+step search_checks bash scripts/search_checks.sh "$OUT"
+
+# 9. The manifest: code versions, inputs' checksums, outputs' checksums.
 {
   echo "date: $(date -u +%FT%TZ)"
   echo "gaia-orbits: $(git rev-parse HEAD)$(git diff --quiet || echo ' (uncommitted changes)')"

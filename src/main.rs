@@ -14,7 +14,7 @@ const USAGE: &str = "usage:
   gaia-orbits reproduce SAMPLE_CSV EPOCH_DIR OUT_CSV [--per-transit] [--excess-noise] [--dr4]
   gaia-orbits orbit IDS_CSV EPOCH_DIR OUT_CSV [--max-period DAYS] [--starts N] [--trial-starts N] [--threads N] [--exact-scan] [--no-jitter] [--dr4] [--dr4-date-cut] [--nss-flags DIR --nss NSS_CSV [--nss-type TYPE] [--dr4-errors] [--rv-from CSV[,CSV]]]
   gaia-orbits at-solutions NSS_CSV EPOCH_DIR OUT_CSV [--dr4] [--dr4-date-cut] [--nss-flags DIR] [--no-jitter] [--nss-type TYPE] [--dr4-errors --nss NSS_CSV] [--rv-from CSV[,CSV]]
-  gaia-orbits inject NSS_CSV EPOCH_DIR OUT_CSV --nss-flags DIR --nss NSS_CSV [--nss-type TYPE] [--seeds K] [--limit N] [--local] [--threads N] [--null] [--no-jitter] [--dr4-errors] [--rv-from CSV[,CSV]]
+  gaia-orbits inject NSS_CSV EPOCH_DIR OUT_CSV --nss-flags DIR --nss NSS_CSV [--nss-type TYPE] [--seeds K] [--limit N] [--local] [--starts N] [--trial-starts N] [--threads N] [--null] [--no-jitter] [--dr4-errors] [--rv-from CSV[,CSV]]
 
 orbit, at-solutions and inject append to an OUT_CSV that exists (same
 header), skipping what it already holds: a stopped run resumes where it
@@ -384,6 +384,21 @@ fn at_solutions(args: &[String]) -> Result<()> {
 /// about the motion alone), for the false-positive rate. Writes the truth,
 /// the fit and its errors, the solution's published `significance` and the
 /// data's time span.
+/// The search's starts from `--starts N` (periodogram peaks) and
+/// `--trial-starts N` (highest distinct trials; 0 for peaks only), for the
+/// checks of the search (scripts/search_checks.sh). The defaults are
+/// [`Search::default`]'s.
+fn start_flags(args: &[String], settings: &mut Search) -> Result<()> {
+    let value = |name: &str| args.iter().position(|a| a == name).map(|i| args.get(i + 1).ok_or_else(|| anyhow::anyhow!(USAGE)));
+    if let Some(v) = value("--starts") {
+        settings.starts = v?.parse()?;
+    }
+    if let Some(v) = value("--trial-starts") {
+        settings.trial_starts = v?.parse()?;
+    }
+    Ok(())
+}
+
 fn inject_command(args: &[String]) -> Result<()> {
     let (nss, dir, out) = (PathBuf::from(&args[0]), PathBuf::from(&args[1]), PathBuf::from(&args[2]));
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
@@ -398,6 +413,7 @@ fn inject_command(args: &[String]) -> Result<()> {
     settings.periods = DR4_PERIODS;
     settings.circular_steps = Some(50_000);
     settings.motion = motion;
+    start_flags(args, &mut settings)?;
     let threads = match value("--threads") {
         Some(v) => v.parse()?,
         None => std::thread::available_parallelism()?,
@@ -575,12 +591,7 @@ fn orbit_command(args: &[String]) -> Result<()> {
     let kind = args.iter().position(|a| a == "--nss-type").and_then(|i| args.get(i + 1));
     let (motion, count) = kind.map_or((Motion::Linear, 1), |k| model_of(k));
     settings.motion = motion;
-    if let Some(i) = args.iter().position(|a| a == "--starts") {
-        settings.starts = args.get(i + 1).ok_or_else(|| anyhow::anyhow!(USAGE))?.parse()?;
-    }
-    if let Some(i) = args.iter().position(|a| a == "--trial-starts") {
-        settings.trial_starts = args.get(i + 1).ok_or_else(|| anyhow::anyhow!(USAGE))?.parse()?;
-    }
+    start_flags(args, &mut settings)?;
     if let Some(i) = args.iter().position(|a| a == "--max-period") {
         settings.periods.1 = args.get(i + 1).ok_or_else(|| anyhow::anyhow!(USAGE))?.parse()?;
     }

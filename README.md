@@ -60,6 +60,23 @@ output; `run_cross_check.sh` writes `MANIFEST_kepmodel.txt`. The search and
 the Monte Carlo use fixed seeds (each injection's from its source and seed
 alone), so a rerun gives identical files.
 
+### Checks of the search
+
+The search refines from the periodogram's highest distinct peaks and, since
+beyond the data's time span the likelihood is a near-flat ridge in period
+with its maximum often off those peaks, from its highest distinct trials
+(`Search::trial_starts`). `run_headline.sh` ends with
+`scripts/search_checks.sh`, which reruns the search with other starts on the
+same data and simulation seeds and writes `OUT_DIR/checks/search_checks.md`
+and its manifest:
+
+- convergence: a seeded sample of each model's sources with 20 and 40
+  trial starts, which should find no higher maximum than the default;
+- peaks only (`--trial-starts 0`): every DR4 solution refitted and compared
+  with DR4, beside the default search's comparison;
+- peaks only on the simulations: the binary models' injections, counting
+  searches that end below the true orbit's ln L, beside the default's.
+
 ### Stopping and resuming
 
 The full run takes many hours. Stop it at any point (Ctrl-C, closing the
@@ -105,7 +122,8 @@ remove `OUT_DIR`; after changing the code, use a new `OUT_DIR`.
   `orbit.rs` the search, ascent, Monte Carlo and injection, `output.rs`
   resumable outputs, `main.rs` the commands); tests in `src/tests/`.
 - `scripts/`: the numpy reproduction and verification, comparisons,
-  masses, kepmodel cross-check, figure and the data fetchers.
+  masses, checks of the search, kepmodel cross-check, figure and the data
+  fetchers.
 - `fetch/`: a page-level reader of the golden-sample Parquet files.
 - `gpu/`, `src/speed/`, `SPEED.md`: speed experiments for the periodogram.
 - `comparison/`: orbitize! on the DR4 pre-release, for timing.
