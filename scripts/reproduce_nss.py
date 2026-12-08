@@ -217,10 +217,12 @@ def main():
                     "radial_velocity (gaia_source) fill in a source's radial velocity where its solution's "
                     "table has none (nss_multiple_orbits)")
     a = ap.parse_args()
-    tables = []
+    tables, without_rv = [], set()
     for path in a.nss.split(","):
         t = pd.read_csv(path)
         t["table"] = os.path.splitext(os.path.basename(path))[0]
+        if "rv_used_in_astrometry" not in t.columns:
+            without_rv.add(t["table"].iloc[0])
         tables.append(t)
     nss = pd.concat(tables, ignore_index=True)
     nss = nss[nss.solution_type.isin(a.types.split(","))]
@@ -228,7 +230,11 @@ def main():
     nss = nss.drop_duplicates(["source_id", "solution_id", "solution_type", "table"])
     if a.rv_from:
         # In order: each CSV's rv_used_in_astrometry (another NSS table) or
-        # radial_velocity (gaia_source) fills the sources still without one.
+        # radial_velocity (gaia_source) fills the sources still without one,
+        # only for tables that give no radial velocity (nss_multiple_orbits).
+        # A solution of nss_two_body_orbit with rv_used_in_astrometry empty
+        # used none, and its published statistics are reproduced without the
+        # perspective term.
         if "rv_used_in_astrometry" not in nss.columns:
             nss["rv_used_in_astrometry"] = np.nan
         nss["rv_source"] = np.where(nss.rv_used_in_astrometry.notna(), "own table", "")
@@ -236,7 +242,7 @@ def main():
             other = pd.read_csv(path)
             col = "rv_used_in_astrometry" if "rv_used_in_astrometry" in other.columns else "radial_velocity"
             rv = other.dropna(subset=[col]).drop_duplicates("source_id").set_index("source_id")[col]
-            missing = nss.rv_used_in_astrometry.isna()
+            missing = nss.rv_used_in_astrometry.isna() & nss.table.isin(without_rv)
             filled = nss.loc[missing, "source_id"].map(rv)
             nss.loc[missing, "rv_used_in_astrometry"] = filled
             nss.loc[missing & nss.rv_used_in_astrometry.notna(), "rv_source"] = os.path.basename(path)
