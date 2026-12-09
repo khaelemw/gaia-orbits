@@ -48,6 +48,7 @@ Then
 ```
 bash scripts/run_headline.sh data/results/final
 bash scripts/run_cross_check.sh data/results/final
+python -I scripts/paper_numbers.py data/results/final
 python -I scripts/plot_headline.py data/results/final/reproduce.csv data/results/final/figure \
   OrbitalAlternative=data/results/final/compare_oa_sources.csv \
   Orbital=data/results/final/compare_orb_sources.csv \
@@ -56,7 +57,9 @@ python -I scripts/plot_headline.py data/results/final/reproduce.csv data/results
 
 `run_headline.sh` writes every table behind the results and a
 `MANIFEST.txt` with the code versions and the SHA-256 of every input and
-output; `run_cross_check.sh` writes `MANIFEST_kepmodel.txt`. The search and
+output; `run_cross_check.sh` writes `MANIFEST_kepmodel.txt`; `paper_numbers.py`
+collects every number quoted in the research note into `paper_numbers.md`,
+each beside the file it comes from. The search and
 the Monte Carlo use fixed seeds (each injection's from its source and seed
 alone), so a rerun gives identical files.
 
